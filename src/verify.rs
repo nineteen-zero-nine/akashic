@@ -10,14 +10,12 @@ use crate::kb::{self, Kb};
 use crate::lint;
 use crate::page::{self, Page, State};
 use crate::source::{self, Source};
+use crate::text::{Quote, find_quote, normalize};
 
 const CHECK_SCHEMA: &str = r#"{"type":"object","properties":{"claims":{"type":"array","items":{"type":"object","properties":{"claim":{"type":"string"},"verdict":{"type":"string","enum":["supported","unsupported"]},"source":{"type":"string"},"quote":{"type":"string"},"problem":{"type":"string"}},"required":["claim","verdict"]}}},"required":["claims"]}"#;
 
 const FIX_SCHEMA: &str =
     r#"{"type":"object","properties":{"summary":{"type":"string"}},"required":["summary"]}"#;
-
-/// A supporting quote shorter than this, once normalised, proves too little.
-const MIN_QUOTE_CHARS: usize = 12;
 
 #[derive(Debug, Serialize)]
 pub struct Finding {
@@ -291,17 +289,16 @@ impl Run<'_> {
                 });
             let Some(text) = text else { continue };
             let quote = entry["quote"].as_str().unwrap_or_default();
-            let needle = normalize(quote);
-            if needle.chars().count() < MIN_QUOTE_CHARS {
-                flag(format!(
+            match find_quote(text, quote) {
+                Quote::Found => {}
+                Quote::TooShort => flag(format!(
                     "the checker's supporting quote is too short to prove the claim: \"{}\"",
                     quote.trim()
-                ));
-            } else if !text.contains(&needle) {
-                flag(format!(
+                )),
+                Quote::Missing => flag(format!(
                     "the checker's supporting quote is not in source `{id}`: \"{}\"",
                     quote.trim()
-                ));
+                )),
             }
         }
 
@@ -427,25 +424,6 @@ fn fix_prompt(page: &Page, cited: &[Source], findings: &[Finding]) -> String {
     )
 }
 
-/// Lowercase, straighten quotes, drop markdown emphasis marks and collapse
-/// whitespace, so that a quote matches despite line wrapping and formatting.
-fn normalize(text: &str) -> String {
-    let cleaned: String = text
-        .chars()
-        .filter_map(|c| match c {
-            '*' | '_' | '`' => None,
-            '\u{2018}' | '\u{2019}' => Some('\''),
-            '\u{201c}' | '\u{201d}' => Some('"'),
-            other => Some(other),
-        })
-        .collect();
-    cleaned
-        .to_lowercase()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
 /// Log the outcome for one page and commit it together with any edit.
 fn record(kb: &Kb, slug: &str, result: &PageResult) -> Result<()> {
     let fixed = if result.fixed > 0 {
@@ -481,17 +459,4 @@ fn record(kb: &Kb, slug: &str, result: &PageResult) -> Result<()> {
     }
     kb.append_log(&heading, &body)?;
     git::commit_all(&kb.root, &message)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn normalize_ignores_wrapping_case_and_emphasis() {
-        let source = normalize("We chose **Postgres**\nbecause we need `SKIP LOCKED`.\n");
-        assert!(source.contains(&normalize("chose Postgres because we need SKIP  LOCKED")));
-        assert!(!source.contains(&normalize("chose SQLite")));
-        assert_eq!(normalize("\u{201c}It\u{2019}s fine\u{201d}"), "\"it's fine\"");
-    }
 }

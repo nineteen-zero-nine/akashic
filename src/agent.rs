@@ -13,6 +13,9 @@ pub const WRITER_TOOLS: &str = "Read,Write,Edit,Glob,Grep";
 /// Tools for an agent that corrects one existing page: it cannot create files.
 pub const FIXER_TOOLS: &str = "Read,Edit";
 
+/// Tools for an agent that answers from the wiki: it can look and not touch.
+pub const READER_TOOLS: &str = "Read,Glob,Grep";
+
 /// Tools for an agent that only checks: it can read and nothing else.
 pub const CHECKER_TOOLS: &str = "Read";
 

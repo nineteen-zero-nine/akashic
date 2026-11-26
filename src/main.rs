@@ -1,11 +1,14 @@
 mod agent;
+mod ask;
 mod git;
 mod ingest;
 mod init;
 mod kb;
 mod lint;
 mod page;
+mod search;
 mod source;
+mod text;
 mod verify;
 
 use std::path::PathBuf;
@@ -63,10 +66,35 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Find pages by keyword, without calling Claude
+    Search {
+        /// Words to look for. Pages matching more of them rank higher
+        #[arg(required = true)]
+        query: Vec<String>,
+        /// The most pages to show
+        #[arg(long, default_value_t = 10)]
+        limit: usize,
+        /// Search archived pages too
+        #[arg(long)]
+        archived: bool,
+        /// Print the results as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Have Claude answer a question from the wiki, with checked quotes
+    Ask {
+        /// The question
+        #[arg(required = true)]
+        question: Vec<String>,
+        /// Print the answer as JSON
+        #[arg(long)]
+        json: bool,
+    },
 }
 
-/// Exit codes: 0 success, 1 lint found errors or verify flagged a page,
-/// 2 the command failed.
+/// Exit codes: 0 success; 1 lint found errors, verify flagged a page, search
+/// matched nothing or the wiki does not answer the question; 2 the command
+/// failed.
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match run(cli) {
@@ -145,6 +173,39 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 );
             }
             if flagged > 0 {
+                return Ok(ExitCode::from(1));
+            }
+        }
+        Command::Search {
+            query,
+            limit,
+            archived,
+            json,
+        } => {
+            let kb = Kb::open(cli.kb.as_deref())?;
+            let query = query.join(" ");
+            let hits = search::run(&kb, &query, &search::Options { limit, archived })?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&hits)?);
+            } else {
+                print!("{}", search::render(&hits));
+            }
+            if hits.is_empty() {
+                eprintln!("no pages match `{query}`");
+                return Ok(ExitCode::from(1));
+            }
+        }
+        Command::Ask { question, json } => {
+            let kb = Kb::open(cli.kb.as_deref())?;
+            let answer = ask::run(&kb, &question.join(" "))?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&answer)?);
+            } else {
+                print!("{}", ask::render(&answer));
+                eprintln!("cost ${:.2}", answer.cost_usd);
+            }
+            if !answer.answered {
+                eprintln!("the knowledge base does not answer this question");
                 return Ok(ExitCode::from(1));
             }
         }

@@ -1,11 +1,11 @@
 use std::collections::BTreeSet;
 
 use anyhow::{Context, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::kb::{self, Kb};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum State {
     Draft,
@@ -155,6 +155,18 @@ pub fn set_state(text: &str, state: State) -> anyhow::Result<String> {
     Err(anyhow::anyhow!("front matter has no top-level `state:` line"))
 }
 
+/// The body of a page and the line number, counted from 1, of its first line
+/// in the file. A page without usable front matter is all body.
+pub fn body_of(text: &str) -> (&str, usize) {
+    match split_front_matter(text) {
+        Ok((_, body)) => {
+            let start = body.as_ptr() as usize - text.as_ptr() as usize;
+            (body, 1 + text[..start].matches('\n').count())
+        }
+        Err(_) => (text, 1),
+    }
+}
+
 fn split_front_matter(text: &str) -> Result<(&str, &str), String> {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let rest = text
@@ -216,7 +228,7 @@ fn prose_only(body: &str) -> String {
 }
 
 /// Targets of `[[slug]]`, `[[slug|label]]` and `[[slug#heading]]`.
-fn wikilinks(prose: &str) -> BTreeSet<String> {
+pub fn wikilinks(prose: &str) -> BTreeSet<String> {
     let mut links = BTreeSet::new();
     for line in prose.lines() {
         let mut rest = line;
@@ -316,6 +328,13 @@ mod tests {
         assert!(out.contains("\r\nstate: archived\r\nsources"), "{out:?}");
 
         assert!(set_state("no front matter", State::Draft).is_err());
+    }
+
+    #[test]
+    fn body_of_reports_where_the_body_starts() {
+        let text = format!("{FRONT}First body line\nSecond\n");
+        assert_eq!(body_of(&text), ("First body line\nSecond\n", 7));
+        assert_eq!(body_of("no front matter\n"), ("no front matter\n", 1));
     }
 
     #[test]

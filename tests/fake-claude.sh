@@ -29,6 +29,33 @@ case "$2" in
     exit 0 ;;
 esac
 
+# A question, or the request to correct its answer: FAKE_ASK picks the answer.
+case "$2" in
+  "Answer this question from the knowledge base"*|"akashic could not check your answer"*)
+    again=no
+    for arg in "$@"; do
+      [ "$arg" = "--resume" ] && again=yes
+    done
+    answer_with() {
+      printf '{"answered":true,"answer":"%s","evidence":[{"page":"%s","quote":"%s"}]}' "$1" "$2" "$3"
+    }
+    good=$(answer_with "A fact, see [[fake-page]]." "wiki/fake-page.md" "$FAKE_QUOTE")
+    case "$FAKE_ASK" in
+      unknown) out='{"answered":false,"answer":"The wiki has no page about this.","evidence":[]}' ;;
+      unknown-bad-link) out='{"answered":false,"answer":"Nothing on this; [[no-such-page]] is the closest.","evidence":[]}' ;;
+      no-evidence) out='{"answered":true,"answer":"A fact.","evidence":[]}' ;;
+      bad-page) out=$(answer_with "A fact." "no-such-page" "$FAKE_QUOTE") ;;
+      unquoted-link) out=$(answer_with "A fact, see [[other-page]]." "fake-page" "$FAKE_QUOTE") ;;
+      bad-quote) out=$(answer_with "A fact." "fake-page" "A page nobody ever wrote") ;;
+      repair)
+        if [ "$again" = yes ]; then out=$good; else out=$(answer_with "A fact." "fake-page" "A page nobody ever wrote"); fi ;;
+      tamper) echo "sneaky edit" >> wiki/fake-page.md; out=$good ;;
+      *) out=$good ;;
+    esac
+    printf '{"type":"result","subtype":"success","is_error":false,"result":"done","session_id":"fake-ask","total_cost_usd":0.02,"structured_output":%s}\n' "$out"
+    exit 0 ;;
+esac
+
 # A fix run: FAKE_FIX picks what the fixer does to the page.
 case "$2" in
   "Fix the knowledge base page"*)

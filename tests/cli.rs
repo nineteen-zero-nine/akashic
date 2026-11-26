@@ -872,3 +872,301 @@ fn verify_fix_discards_everything_if_the_second_checker_edits_the_page() {
     assert!(!fake_page(&fx).contains("sneaky edit"));
     fx.assert_clean();
 }
+
+/// Write a page straight into `wiki/`, as an agent would have.
+fn write_page(fx: &Fixture, slug: &str, title: &str, summary: &str, state: &str, body: &str) {
+    std::fs::write(
+        fx.kb().join(format!("wiki/{slug}.md")),
+        format!("---\ntitle: {title}\nsummary: {summary}\nstate: {state}\nsources: []\n---\n{body}"),
+    )
+    .unwrap();
+}
+
+fn queue_pages(fx: &Fixture) {
+    write_page(
+        fx,
+        "job-queue",
+        "Job queue",
+        "The job queue is stored in Postgres.",
+        "validated",
+        "# Job queue\n\nWorkers poll the queue.\nSee [[storage-decision]].\n",
+    );
+    write_page(
+        fx,
+        "storage-decision",
+        "Storage decision",
+        "Why the team picked a datastore.",
+        "draft",
+        "# Storage decision\n\nPostgres was chosen for the job queue.\nSQLite timed out at 8 workers.\nUnrelated line.\n",
+    );
+    write_page(
+        fx,
+        "old-redis-plan",
+        "Old Redis plan",
+        "An abandoned plan to put the job queue in Redis.",
+        "archived",
+        "Redis Streams was considered.\n",
+    );
+    write_page(
+        fx,
+        "networking",
+        "Networking",
+        "How services reach each other.",
+        "draft",
+        "The network uses a job runner between hosts.\n",
+    );
+}
+
+#[test]
+fn search_ranks_pages_and_shows_matching_lines_without_calling_claude() {
+    let fx = Fixture::new();
+    queue_pages(&fx);
+
+    let out = fx
+        .akashic("ok")
+        .args(["search", "job", "queue"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let out = String::from_utf8(out).unwrap();
+    let order: Vec<&str> = out
+        .lines()
+        .filter(|l| l.starts_with("wiki/"))
+        .map(|l| l.split(' ').next().unwrap())
+        .collect();
+    // Both words in the title and slug, then both in the body, then one word only.
+    assert_eq!(
+        order,
+        ["wiki/job-queue.md", "wiki/storage-decision.md", "wiki/networking.md"],
+        "{out}"
+    );
+    assert!(out.contains("wiki/job-queue.md — Job queue (validated)\n  The job queue is stored in Postgres.\n"), "{out}");
+    // Line numbers are those of the file, front matter included.
+    assert!(out.contains("  9: Postgres was chosen for the job queue.\n"), "{out}");
+    assert!(!out.contains("Unrelated line"), "{out}");
+    assert!(!out.contains("old-redis-plan"), "archived pages are hidden: {out}");
+    assert_eq!(fx.fake_log(), "", "search must not call Claude");
+}
+
+#[test]
+fn search_matches_word_starts_ignores_stopwords_and_can_include_archived_pages() {
+    let fx = Fixture::new();
+    queue_pages(&fx);
+
+    // "work" finds "Workers" and "workers", and not "network".
+    fx.akashic("ok")
+        .args(["search", "work"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("wiki/job-queue.md"))
+        .stdout(predicate::str::contains("wiki/storage-decision.md"))
+        .stdout(predicate::str::contains("networking").not());
+
+    // A question works as a query: only "sqlite" is left to match.
+    fx.akashic("ok")
+        .args(["search", "Why did we", "reject SQLite?"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("wiki/storage-decision.md"))
+        .stdout(predicate::str::contains("  10: SQLite timed out at 8 workers."))
+        .stdout(predicate::str::contains("job-queue.md").not());
+
+    fx.akashic("ok")
+        .args(["search", "redis"])
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr(predicate::str::contains("no pages match `redis`"));
+    fx.akashic("ok")
+        .args(["search", "redis", "--archived"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("wiki/old-redis-plan.md — Old Redis plan (archived)"));
+}
+
+#[test]
+fn search_prints_json_and_honours_the_limit() {
+    let fx = Fixture::new();
+    queue_pages(&fx);
+
+    let out = fx
+        .akashic("ok")
+        .args(["search", "job queue", "--json", "--limit", "2"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let hits: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    let hits = hits.as_array().unwrap();
+    assert_eq!(hits.len(), 2);
+    assert_eq!(hits[0]["page"], "wiki/job-queue.md");
+    assert_eq!(hits[0]["slug"], "job-queue");
+    assert_eq!(hits[0]["state"], "validated");
+    assert_eq!(hits[0]["terms_matched"], 2);
+    assert_eq!(hits[1]["matches"][0]["line"], 9);
+
+    fx.akashic("ok")
+        .args(["search", "nothing-like-this", "--json"])
+        .assert()
+        .code(1)
+        .stdout("[]\n");
+    fx.akashic("ok").args(["search", "?!"]).assert().code(2);
+    fx.akashic("ok").arg("search").assert().code(2);
+}
+
+const PAGE_QUOTE: &str = "A page written by the fake agent";
+
+#[test]
+fn ask_prints_an_answer_whose_quotes_are_found_in_the_pages() {
+    let fx = Fixture::new();
+    ingest_postgres_note(&fx);
+    let commits = fx.commits().len();
+    let calls_before = fx.fake_log().lines().count();
+
+    fx.akashic("ok")
+        .env("FAKE_QUOTE", PAGE_QUOTE)
+        .args(["ask", "What did we", "choose?"])
+        .assert()
+        .success()
+        .stdout("A fact, see [[fake-page]].\n\nPages:\n  wiki/fake-page.md (draft, not verified)\n")
+        .stderr(predicate::str::contains("cost $0.02"));
+
+    // Asking writes nothing.
+    assert_eq!(fx.commits().len(), commits);
+    fx.assert_clean();
+
+    // One fresh session that can look and not touch.
+    let log = fx.fake_log();
+    let call = log.lines().nth(calls_before).expect("one ask call");
+    assert!(call.starts_with("-p Answer this question from the knowledge base"), "{call}");
+    let flags = log.lines().skip(calls_before).collect::<Vec<_>>().join("\n");
+    assert!(flags.contains("Question: What did we choose?"), "{flags}");
+    assert!(flags.contains("--tools Read,Glob,Grep --permission-mode"), "{flags}");
+    assert!(!flags.contains("--resume"));
+    assert_eq!(claude_calls(&fx, "Answer"), 1);
+}
+
+#[test]
+fn ask_reports_the_state_of_the_pages_in_json() {
+    let fx = Fixture::new();
+    ingest_postgres_note(&fx);
+    fx.akashic("ok")
+        .env("FAKE_QUOTE", QUOTE)
+        .arg("verify")
+        .assert()
+        .success();
+
+    let out = fx
+        .akashic("ok")
+        .env("FAKE_QUOTE", PAGE_QUOTE)
+        .args(["ask", "--json", "What did we choose?"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let answer: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(answer["answered"], true);
+    assert_eq!(answer["answer"], "A fact, see [[fake-page]].");
+    assert_eq!(answer["pages"][0]["page"], "wiki/fake-page.md");
+    assert_eq!(answer["pages"][0]["title"], "Fake page");
+    assert_eq!(answer["pages"][0]["state"], "validated");
+    assert_eq!(answer["cost_usd"], 0.02);
+}
+
+#[test]
+fn ask_exits_1_when_the_wiki_does_not_answer_the_question() {
+    let fx = Fixture::new();
+    ingest_postgres_note(&fx);
+
+    fx.akashic("ok")
+        .env("FAKE_ASK", "unknown")
+        .args(["ask", "What is the Redis eviction policy?"])
+        .assert()
+        .code(1)
+        .stdout("The wiki has no page about this.\n")
+        .stderr(predicate::str::contains("does not answer this question"));
+    assert_eq!(claude_calls(&fx, "akashic could not check"), 0);
+}
+
+#[test]
+fn ask_has_a_bad_quote_corrected_in_the_same_session() {
+    let fx = Fixture::new();
+    ingest_postgres_note(&fx);
+
+    fx.akashic("ok")
+        .env("FAKE_ASK", "repair")
+        .env("FAKE_QUOTE", PAGE_QUOTE)
+        .args(["ask", "What did we choose?"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("A fact, see [[fake-page]]."))
+        .stderr(predicate::str::contains("asking for a correction"));
+
+    let log = fx.fake_log();
+    let repair = log
+        .lines()
+        .position(|l| l.starts_with("-p akashic could not check your answer"))
+        .expect("a correction was requested");
+    let rest = log.lines().skip(repair).collect::<Vec<_>>().join("\n");
+    assert!(rest.contains("the quote from `fake-page` is not in wiki/fake-page.md"), "{rest}");
+    assert!(rest.contains("--resume fake-ask"), "{rest}");
+}
+
+#[test]
+fn ask_withholds_an_answer_it_cannot_tie_to_the_wiki() {
+    let fx = Fixture::new();
+    ingest_postgres_note(&fx);
+
+    for (mode, problem) in [
+        ("bad-quote", "the quote from `fake-page` is not in wiki/fake-page.md"),
+        ("bad-page", "names page `no-such-page`, which does not exist"),
+        ("no-evidence", "an answer needs at least one `evidence` entry"),
+        ("unquoted-link", "names [[other-page]], which does not exist"),
+        ("unknown-bad-link", "names [[no-such-page]], which does not exist"),
+    ] {
+        fx.akashic("ok")
+            .env("FAKE_ASK", mode)
+            .env("FAKE_QUOTE", PAGE_QUOTE)
+            .args(["ask", "What did we choose?"])
+            .assert()
+            .code(2)
+            .stdout("")
+            .stderr(predicate::str::contains("could not be tied to the wiki"))
+            .stderr(predicate::str::contains(problem));
+    }
+    // Each failed answer got exactly one chance to be corrected.
+    assert_eq!(claude_calls(&fx, "Answer"), 5);
+    assert_eq!(claude_calls(&fx, "akashic could not check"), 5);
+
+    // A real page named in the answer still needs a quote of its own.
+    write_page(&fx, "other-page", "Other", "Another page.", "draft", "Other.\n");
+    fx.akashic("ok")
+        .env("FAKE_ASK", "unquoted-link")
+        .env("FAKE_QUOTE", PAGE_QUOTE)
+        .args(["ask", "What did we choose?"])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("names [[other-page]] and `evidence` has no quote from it"));
+}
+
+#[test]
+fn ask_works_on_uncommitted_pages_and_never_discards_changes() {
+    let fx = Fixture::new();
+    ingest_postgres_note(&fx);
+    write_page(&fx, "wip", "Work in progress", "Not committed yet.", "draft", "Pending.\n");
+
+    // Even if the agent managed to write, a reader warns and leaves the tree alone.
+    fx.akashic("ok")
+        .env("FAKE_ASK", "tamper")
+        .env("FAKE_QUOTE", PAGE_QUOTE)
+        .args(["ask", "What did we choose?"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("warning: files in the knowledge base changed"));
+    assert!(fx.kb().join("wiki/wip.md").exists());
+    assert!(fake_page(&fx).contains("sneaky edit"));
+}
