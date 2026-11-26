@@ -6,6 +6,10 @@ use serde::Deserialize;
 
 pub const CONFIG_FILE: &str = "akashic.toml";
 pub const SCHEMA_FILE: &str = "SCHEMA.md";
+pub const GUIDE_FILE: &str = "GUIDE.md";
+
+/// How to use the CLI, for agents that read or feed the knowledge base.
+pub const GUIDE: &str = include_str!("../templates/GUIDE.md");
 pub const MANIFEST_FILE: &str = "sources.json";
 pub const INDEX_FILE: &str = "index.md";
 pub const LOG_FILE: &str = "log.md";

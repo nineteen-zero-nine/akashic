@@ -33,6 +33,7 @@ pub fn run(dir: &Path) -> Result<()> {
     }
     write(kb::CONFIG_FILE, CONFIG_TEMPLATE)?;
     write(kb::SCHEMA_FILE, SCHEMA_TEMPLATE)?;
+    write(kb::GUIDE_FILE, kb::GUIDE)?;
     write(kb::MANIFEST_FILE, "[]\n")?;
     write(kb::INDEX_FILE, &lint::render_index(&[]))?;
     write(

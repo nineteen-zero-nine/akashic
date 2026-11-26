@@ -14,7 +14,7 @@ mod verify;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 
 use crate::kb::Kb;
@@ -89,6 +89,13 @@ enum Command {
         /// Print the answer as JSON
         #[arg(long)]
         json: bool,
+    },
+    /// Print the usage guide for agents; works outside a knowledge base
+    Guide {
+        /// Write it to GUIDE.md in the knowledge base instead, to bring an
+        /// older knowledge base up to date
+        #[arg(long)]
+        write: bool,
     },
 }
 
@@ -208,6 +215,18 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 eprintln!("the knowledge base does not answer this question");
                 return Ok(ExitCode::from(1));
             }
+        }
+        Command::Guide { write: false } => print!("{}", kb::GUIDE),
+        Command::Guide { write: true } => {
+            let kb = Kb::open(cli.kb.as_deref())?;
+            let was_clean = kb.root.join(".git").exists() && git::changed_paths(&kb.root)?.is_empty();
+            let path = kb.path(kb::GUIDE_FILE);
+            std::fs::write(&path, kb::GUIDE)
+                .with_context(|| format!("writing {}", path.display()))?;
+            if was_clean && !git::changed_paths(&kb.root)?.is_empty() {
+                git::commit_all(&kb.root, "guide: update")?;
+            }
+            println!("{} is up to date", kb::GUIDE_FILE);
         }
     }
     Ok(ExitCode::SUCCESS)

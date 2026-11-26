@@ -103,6 +103,7 @@ fn init_creates_a_committed_knowledge_base_that_passes_lint() {
     for file in [
         "akashic.toml",
         "SCHEMA.md",
+        "GUIDE.md",
         "sources.json",
         "index.md",
         "log.md",
@@ -1169,4 +1170,69 @@ fn ask_works_on_uncommitted_pages_and_never_discards_changes() {
         .stderr(predicate::str::contains("warning: files in the knowledge base changed"));
     assert!(fx.kb().join("wiki/wip.md").exists());
     assert!(fake_page(&fx).contains("sneaky edit"));
+}
+
+#[test]
+fn guide_is_written_by_init_and_printed_anywhere() {
+    let fx = Fixture::new();
+    let written = std::fs::read_to_string(fx.kb().join("GUIDE.md")).unwrap();
+
+    // Outside any knowledge base, the guide is still available.
+    let printed = fx
+        .akashic("ok")
+        .current_dir(fx.dir.path())
+        .arg("guide")
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    assert_eq!(String::from_utf8(printed).unwrap(), written);
+
+    for needle in [
+        "akashic search",
+        "akashic ask",
+        "akashic ingest",
+        "akashic verify",
+        "akashic lint",
+        "--kb",
+        "AKASHIC_KB",
+        "--json",
+        "--archived",
+        "--fix",
+        "--title",
+    ] {
+        assert!(written.contains(needle), "the guide should mention {needle}");
+    }
+    assert!(written.lines().count() <= 60, "the guide should stay short");
+    assert_eq!(fx.fake_log(), "");
+}
+
+#[test]
+fn guide_write_restores_the_guide_and_commits_it() {
+    let fx = Fixture::new();
+    let original = std::fs::read_to_string(fx.kb().join("GUIDE.md")).unwrap();
+    std::fs::remove_file(fx.kb().join("GUIDE.md")).unwrap();
+    fx.git(&["commit", "-q", "-am", "an older knowledge base without a guide"]);
+
+    fx.akashic("ok")
+        .args(["guide", "--write"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("GUIDE.md is up to date"));
+    assert_eq!(std::fs::read_to_string(fx.kb().join("GUIDE.md")).unwrap(), original);
+    assert_eq!(fx.commits().last().unwrap(), "guide: update");
+    fx.assert_clean();
+
+    // Nothing to do the second time, so no new commit.
+    let commits = fx.commits().len();
+    fx.akashic("ok").args(["guide", "--write"]).assert().success();
+    assert_eq!(fx.commits().len(), commits);
+
+    // Outside a knowledge base there is nowhere to write it.
+    fx.akashic("ok")
+        .current_dir(fx.dir.path())
+        .args(["guide", "--write"])
+        .assert()
+        .code(2);
 }
