@@ -52,6 +52,16 @@ pub fn changed_paths(root: &Path) -> Result<Vec<String>> {
     Ok(paths)
 }
 
+/// A string that changes whenever the uncommitted state of the tree changes.
+pub fn fingerprint(root: &Path) -> Result<String> {
+    let status = run(
+        root,
+        &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+    )?;
+    let diff = run(root, &["diff", "HEAD"])?;
+    Ok(format!("{status}\n{diff}"))
+}
+
 pub fn commit_all(root: &Path, message: &str) -> Result<()> {
     run(root, &["add", "-A"])?;
     run(root, &["commit", "-q", "-m", message])?;

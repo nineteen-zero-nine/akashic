@@ -56,6 +56,9 @@ enum Command {
     Verify {
         /// Pages to check, by slug or path. Default: every draft page
         pages: Vec<String>,
+        /// Have Claude correct flagged pages, then check them again
+        #[arg(long)]
+        fix: bool,
         /// Print the results as JSON
         #[arg(long)]
         json: bool,
@@ -103,9 +106,9 @@ fn run(cli: Cli) -> Result<ExitCode> {
             }
             println!("index.md is up to date");
         }
-        Command::Verify { pages, json } => {
+        Command::Verify { pages, fix, json } => {
             let kb = Kb::open(cli.kb.as_deref())?;
-            let summary = verify::run(&kb, &pages)?;
+            let summary = verify::run(&kb, &pages, fix)?;
             let flagged = summary.results.iter().filter(|r| !r.validated).count();
             if json {
                 println!("{}", serde_json::to_string_pretty(&summary)?);
@@ -113,11 +116,19 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 println!("no draft pages to verify");
             } else {
                 for result in &summary.results {
+                    let fixed = if result.fixed > 0 {
+                        format!(", {} problem(s) fixed", result.fixed)
+                    } else {
+                        String::new()
+                    };
                     if result.validated {
-                        println!("validated  {} ({} claims)", result.page, result.claims);
+                        println!(
+                            "validated  {} ({} claims{fixed})",
+                            result.page, result.claims
+                        );
                     } else {
                         println!(
-                            "flagged    {} ({} problem(s) in {} claims)",
+                            "flagged    {} ({} problem(s) in {} claims{fixed})",
                             result.page,
                             result.findings.len(),
                             result.claims

@@ -698,3 +698,177 @@ fn ingest_puts_a_validated_page_back_to_draft_when_it_changes_it() {
     assert!(index.contains("Fake page (draft)"), "{index}");
     fx.assert_clean();
 }
+
+const QUOTE: &str = "We chose Postgres over SQLite";
+
+fn claude_calls(fx: &Fixture, prompt_start: &str) -> usize {
+    fx.fake_log()
+        .lines()
+        .filter(|line| line.starts_with(&format!("-p {prompt_start}")))
+        .count()
+}
+
+#[test]
+fn verify_without_fix_never_runs_the_fixer() {
+    let fx = Fixture::new();
+    ingest_postgres_note(&fx);
+    fx.akashic("ok")
+        .env("FAKE_VERIFY", "unsupported")
+        .arg("verify")
+        .assert()
+        .code(1);
+    assert_eq!(claude_calls(&fx, "Fix"), 0);
+}
+
+#[test]
+fn verify_fix_corrects_the_page_and_validates_it_after_a_fresh_check() {
+    let fx = Fixture::new();
+    ingest_postgres_note(&fx);
+
+    fx.akashic("ok")
+        .env("FAKE_VERIFY", "unsupported-until-fixed")
+        .env("FAKE_QUOTE", QUOTE)
+        .args(["verify", "--fix"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "validated  wiki/fake-page.md (1 claims, 1 problem(s) fixed)",
+        ))
+        .stdout(predicate::str::contains("1 validated, 0 flagged, cost $0.07"));
+
+    let page = fake_page(&fx);
+    assert!(page.contains("FIXED."), "{page}");
+    assert!(page.contains("\nstate: validated\n"), "{page}");
+    let log = std::fs::read_to_string(fx.kb().join("log.md")).unwrap();
+    assert!(log.contains("verify | fake-page | validated"), "{log}");
+    assert!(log.contains("Fixed: 1 problem(s)"), "{log}");
+    assert_eq!(
+        fx.commits().last().unwrap(),
+        "verify: fake-page validated (1 fixed)"
+    );
+    fx.assert_clean();
+    fx.akashic("ok").arg("lint").assert().success();
+
+    // Check, fix, check again: the fixer is told the problem and may only read and edit.
+    assert_eq!(claude_calls(&fx, "Verify"), 2);
+    assert_eq!(claude_calls(&fx, "Fix"), 1);
+    let log = fx.fake_log();
+    assert!(log.contains("Problem: The source does not say this."), "{log}");
+    assert!(log.contains("--tools Read,Edit --permission-mode"), "{log}");
+}
+
+#[test]
+fn verify_fix_keeps_an_edit_that_leaves_fewer_problems() {
+    let fx = Fixture::new();
+    ingest_postgres_note(&fx);
+
+    fx.akashic("ok")
+        .env("FAKE_VERIFY", "two-then-one")
+        .args(["verify", "--fix"])
+        .assert()
+        .code(1)
+        .stdout(predicate::str::contains(
+            "flagged    wiki/fake-page.md (1 problem(s) in 1 claims, 1 problem(s) fixed)",
+        ));
+
+    let page = fake_page(&fx);
+    assert!(page.contains("FIXED."), "{page}");
+    assert!(page.contains("\nstate: draft\n"), "{page}");
+    assert_eq!(
+        fx.commits().last().unwrap(),
+        "verify: fake-page flagged (1 problem(s), 1 fixed)"
+    );
+    fx.assert_clean();
+}
+
+#[test]
+fn verify_fix_discards_an_edit_that_does_not_reduce_the_problems() {
+    let fx = Fixture::new();
+    ingest_postgres_note(&fx);
+
+    fx.akashic("ok")
+        .env("FAKE_VERIFY", "unsupported")
+        .args(["verify", "--fix"])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("no fewer than before; discarded"))
+        .stdout(predicate::str::contains("flagged    wiki/fake-page.md (1 problem(s) in 1 claims)"));
+
+    assert!(!fake_page(&fx).contains("FIXED"));
+    assert!(fake_page(&fx).contains("\nstate: draft\n"));
+    fx.assert_clean();
+}
+
+#[test]
+fn verify_fix_discards_an_edit_that_breaks_lint_without_checking_it() {
+    let fx = Fixture::new();
+    ingest_postgres_note(&fx);
+
+    fx.akashic("ok")
+        .env("FAKE_VERIFY", "unsupported-until-fixed")
+        .env("FAKE_FIX", "breaks-lint")
+        .env("FAKE_QUOTE", QUOTE)
+        .args(["verify", "--fix"])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("broke lint"))
+        .stderr(predicate::str::contains("broken link [[missing-page]]"));
+
+    assert!(!fake_page(&fx).contains("FIXED"));
+    assert_eq!(claude_calls(&fx, "Verify"), 1, "a discarded fix is not re-checked");
+    fx.assert_clean();
+    fx.akashic("ok").arg("lint").assert().success();
+}
+
+#[test]
+fn verify_fix_leaves_the_page_flagged_when_the_fixer_changes_nothing() {
+    let fx = Fixture::new();
+    ingest_postgres_note(&fx);
+
+    fx.akashic("ok")
+        .env("FAKE_VERIFY", "unsupported-until-fixed")
+        .env("FAKE_FIX", "noop")
+        .args(["verify", "--fix"])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("left wiki/fake-page.md unchanged"));
+    assert_eq!(claude_calls(&fx, "Verify"), 1);
+    fx.assert_clean();
+}
+
+#[test]
+fn verify_fix_fails_and_cleans_up_when_the_fixer_touches_another_file() {
+    let fx = Fixture::new();
+    ingest_postgres_note(&fx);
+    let commits = fx.commits().len();
+
+    fx.akashic("ok")
+        .env("FAKE_VERIFY", "unsupported-until-fixed")
+        .env("FAKE_FIX", "outside")
+        .args(["verify", "--fix"])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("changed files other than wiki/fake-page.md"));
+
+    assert!(!fx.kb().join("stray.txt").exists());
+    assert!(!fake_page(&fx).contains("FIXED"));
+    assert_eq!(fx.commits().len(), commits);
+    fx.assert_clean();
+}
+
+#[test]
+fn verify_fix_discards_everything_if_the_second_checker_edits_the_page() {
+    let fx = Fixture::new();
+    ingest_postgres_note(&fx);
+    // First check flags the page; make the checker tamper only once the page is fixed.
+    fx.akashic("ok")
+        .env("FAKE_VERIFY", "tamper-after-fix")
+        .args(["verify", "--fix"])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("the checker changed files"));
+
+    assert!(!fake_page(&fx).contains("FIXED"));
+    assert!(!fake_page(&fx).contains("sneaky edit"));
+    fx.assert_clean();
+}
