@@ -1,12 +1,10 @@
-use std::io::Write;
-
 use anyhow::{Context, Result, bail};
 
 use crate::agent;
 use crate::git;
 use crate::kb::{self, Kb};
 use crate::lint;
-use crate::page;
+use crate::page::{self, State};
 use crate::source::{self, Captured, Source};
 
 const REPORT_SCHEMA: &str = r#"{"type":"object","properties":{"ingested":{"type":"boolean"},"summary":{"type":"string"}},"required":["ingested","summary"]}"#;
@@ -77,7 +75,14 @@ fn fold_into_wiki(kb: &Kb, source: &Source) -> Result<Ingested> {
         .with_context(|| format!("reading {}", schema_path.display()))?;
 
     eprintln!("running Claude on {}…", source.reading_path());
-    let mut outcome = agent::run(kb, &ingest_prompt(source), &system, REPORT_SCHEMA, None)?;
+    let mut outcome = agent::run(
+        kb,
+        &ingest_prompt(source),
+        &system,
+        REPORT_SCHEMA,
+        agent::WRITER_TOOLS,
+        None,
+    )?;
     let mut cost_usd = outcome.cost_usd;
 
     let mut summary = one_line(outcome.structured["summary"].as_str().unwrap_or_default());
@@ -99,6 +104,7 @@ fn fold_into_wiki(kb: &Kb, source: &Source) -> Result<Ingested> {
             &repair_prompt(&problems),
             &system,
             REPORT_SCHEMA,
+            agent::WRITER_TOOLS,
             Some(&session),
         )?;
         // A resumed session reports the running total for the whole conversation.
@@ -118,11 +124,30 @@ fn fold_into_wiki(kb: &Kb, source: &Source) -> Result<Ingested> {
         );
     }
 
+    let pages = git::changed_paths(&kb.root)?;
+    demote_changed_pages(kb, &pages)?;
     Ok(Ingested {
         summary,
-        pages: git::changed_paths(&kb.root)?,
+        pages,
         cost_usd,
     })
+}
+
+/// A page that was edited is no longer the page that was verified. Whatever
+/// the agent wrote in `state`, a changed page goes back to `draft`.
+fn demote_changed_pages(kb: &Kb, changed: &[String]) -> Result<()> {
+    for rel in changed {
+        let path = kb.path(rel);
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        if page::state_of(&text) == Some(State::Validated) {
+            let demoted = page::set_state(&text, State::Draft)
+                .with_context(|| format!("resetting the state of {rel}"))?;
+            std::fs::write(&path, demoted).with_context(|| format!("writing {rel}"))?;
+        }
+    }
+    Ok(())
 }
 
 fn ingest_prompt(source: &Source) -> String {
@@ -209,21 +234,14 @@ fn is_used(kb: &Kb, source_id: &str) -> Result<bool> {
 }
 
 fn append_log(kb: &Kb, source: &Source, ingested: &Ingested) -> Result<()> {
-    let path = kb.path(kb::LOG_FILE);
-    let mut file = std::fs::OpenOptions::new()
-        .append(true)
-        .create(true)
-        .open(&path)
-        .with_context(|| format!("opening {}", path.display()))?;
-    write!(
-        file,
-        "\n## [{}] ingest | {}\n\n{}\n\nPages: {}\n",
-        kb::utc_now(),
-        source.id,
-        ingested.summary,
-        ingested.pages.join(", ")
+    kb.append_log(
+        &format!("ingest | {}", source.id),
+        &format!(
+            "{}\n\nPages: {}",
+            ingested.summary,
+            ingested.pages.join(", ")
+        ),
     )
-    .with_context(|| format!("writing {}", path.display()))
 }
 
 fn one_line(text: &str) -> String {

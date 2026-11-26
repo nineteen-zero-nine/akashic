@@ -79,6 +79,19 @@ impl Kb {
     pub fn path(&self, rel: &str) -> PathBuf {
         self.root.join(rel)
     }
+
+    /// Append a timestamped entry to `log.md`.
+    pub fn append_log(&self, heading: &str, body: &str) -> Result<()> {
+        use std::io::Write;
+        let path = self.path(LOG_FILE);
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(&path)
+            .with_context(|| format!("opening {}", path.display()))?;
+        write!(file, "\n## [{}] {heading}\n\n{}\n", utc_now(), body.trim_end())
+            .with_context(|| format!("writing {}", path.display()))
+    }
 }
 
 /// Current time as an ISO 8601 UTC timestamp, e.g. `2026-11-26T21:40:00Z`.

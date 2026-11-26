@@ -5,9 +5,13 @@ use serde_json::Value;
 
 use crate::kb::Kb;
 
-/// The only tools an agent gets: file reading, searching and editing. No shell
-/// and no network, so a hostile source cannot make the agent run or send anything.
-const TOOLS: &str = "Read,Write,Edit,Glob,Grep";
+/// Tools for an agent that writes pages: file reading, searching and editing.
+/// No shell and no network, so a hostile source cannot make the agent run or
+/// send anything.
+pub const WRITER_TOOLS: &str = "Read,Write,Edit,Glob,Grep";
+
+/// Tools for an agent that only checks: it can read and nothing else.
+pub const CHECKER_TOOLS: &str = "Read";
 
 pub struct Outcome {
     pub session_id: Option<String>,
@@ -17,12 +21,14 @@ pub struct Outcome {
 }
 
 /// Run Claude Code once, non-interactively, inside the knowledge base.
-/// `resume` continues an earlier session so the agent keeps its context.
+/// `tools` is the full list of tools the agent may use. `resume` continues an
+/// earlier session so the agent keeps its context.
 pub fn run(
     kb: &Kb,
     prompt: &str,
     system: &str,
     json_schema: &str,
+    tools: &str,
     resume: Option<&str>,
 ) -> Result<Outcome> {
     let bin = std::env::var("AKASHIC_CLAUDE_BIN")
@@ -39,7 +45,7 @@ pub fn run(
         .args(["--json-schema", json_schema])
         .args(["--append-system-prompt", system])
         .arg("--restricted")
-        .args(["--tools", TOOLS])
+        .args(["--tools", tools])
         .args(["--permission-mode", "acceptEdits"])
         .args(["--permission-prompts", "none"]);
     if let Some(model) = &kb.config.claude.model {

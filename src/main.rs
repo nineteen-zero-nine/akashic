@@ -6,6 +6,7 @@ mod kb;
 mod lint;
 mod page;
 mod source;
+mod verify;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -51,9 +52,18 @@ enum Command {
     },
     /// Regenerate index.md from page front matter
     Index,
+    /// Have Claude check pages against their sources and mark the ones that hold up as validated
+    Verify {
+        /// Pages to check, by slug or path. Default: every draft page
+        pages: Vec<String>,
+        /// Print the results as JSON
+        #[arg(long)]
+        json: bool,
+    },
 }
 
-/// Exit codes: 0 success, 1 lint found errors, 2 the command failed.
+/// Exit codes: 0 success, 1 lint found errors or verify flagged a page,
+/// 2 the command failed.
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match run(cli) {
@@ -92,6 +102,40 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 git::commit_all(&kb.root, "index: regenerate")?;
             }
             println!("index.md is up to date");
+        }
+        Command::Verify { pages, json } => {
+            let kb = Kb::open(cli.kb.as_deref())?;
+            let summary = verify::run(&kb, &pages)?;
+            let flagged = summary.results.iter().filter(|r| !r.validated).count();
+            if json {
+                println!("{}", serde_json::to_string_pretty(&summary)?);
+            } else if summary.results.is_empty() {
+                println!("no draft pages to verify");
+            } else {
+                for result in &summary.results {
+                    if result.validated {
+                        println!("validated  {} ({} claims)", result.page, result.claims);
+                    } else {
+                        println!(
+                            "flagged    {} ({} problem(s) in {} claims)",
+                            result.page,
+                            result.findings.len(),
+                            result.claims
+                        );
+                        for finding in &result.findings {
+                            println!("  - {}\n    {}", finding.claim, finding.problem);
+                        }
+                    }
+                }
+                println!(
+                    "{} validated, {flagged} flagged, cost ${:.2}",
+                    summary.results.len() - flagged,
+                    summary.cost_usd
+                );
+            }
+            if flagged > 0 {
+                return Ok(ExitCode::from(1));
+            }
         }
     }
     Ok(ExitCode::SUCCESS)

@@ -124,6 +124,37 @@ fn parse_page(slug: &str, rel: String, text: &str) -> Page {
     }
 }
 
+/// The `state` in a page's front matter, if the front matter is usable.
+pub fn state_of(text: &str) -> Option<State> {
+    let (yaml, _) = split_front_matter(text).ok()?;
+    parse_meta(yaml).ok().map(|meta| meta.state)
+}
+
+/// The page text with its front matter `state` replaced, everything else
+/// untouched.
+pub fn set_state(text: &str, state: State) -> anyhow::Result<String> {
+    let (yaml, _) = split_front_matter(text).map_err(anyhow::Error::msg)?;
+    // `yaml` is a slice of `text`, so this is where the front matter starts.
+    let mut offset = yaml.as_ptr() as usize - text.as_ptr() as usize;
+    for line in yaml.split_inclusive('\n') {
+        if line.starts_with("state:") {
+            let ending = &line[line.trim_end_matches(['\r', '\n']).len()..];
+            let mut out = String::with_capacity(text.len() + 8);
+            out.push_str(&text[..offset]);
+            out.push_str("state: ");
+            out.push_str(state.as_str());
+            out.push_str(ending);
+            out.push_str(&text[offset + line.len()..]);
+            return match state_of(&out) {
+                Some(found) if found == state => Ok(out),
+                _ => Err(anyhow::anyhow!("could not rewrite the `state` line")),
+            };
+        }
+        offset += line.len();
+    }
+    Err(anyhow::anyhow!("front matter has no top-level `state:` line"))
+}
+
 fn split_front_matter(text: &str) -> Result<(&str, &str), String> {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let rest = text
@@ -267,6 +298,24 @@ mod tests {
         assert!(bad_state.meta.unwrap_err().contains("invalid front matter"));
         let empty = page("---\ntitle: ''\nsummary: S\nstate: draft\nsources: []\n---\n");
         assert!(empty.meta.unwrap_err().contains("`title` is empty"));
+    }
+
+    #[test]
+    fn set_state_rewrites_only_the_state_line() {
+        let text = format!("{FRONT}Body mentions state: draft too.\n");
+        let out = set_state(&text, State::Validated).unwrap();
+        assert_eq!(
+            out,
+            "---\ntitle: T\nsummary: S\nstate: validated\nsources: [a-1]\n---\nBody mentions state: draft too.\n"
+        );
+        assert_eq!(state_of(&out), Some(State::Validated));
+        assert_eq!(set_state(&out, State::Draft).unwrap(), text);
+
+        let crlf = "---\r\ntitle: T\r\nsummary: S\r\nstate: 'draft'  # note\r\nsources: []\r\n---\r\nBody\r\n";
+        let out = set_state(crlf, State::Archived).unwrap();
+        assert!(out.contains("\r\nstate: archived\r\nsources"), "{out:?}");
+
+        assert!(set_state("no front matter", State::Draft).is_err());
     }
 
     #[test]

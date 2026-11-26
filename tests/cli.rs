@@ -486,3 +486,215 @@ fn lint_detects_a_source_edited_after_capture() {
         .code(1)
         .stdout(predicate::str::contains("no longer matches the hash"));
 }
+
+/// Ingest a one-line note with the fake agent, leaving `wiki/fake-page.md` as a draft.
+fn ingest_postgres_note(fx: &Fixture) {
+    let note = fx.note("decision.md", "We chose Postgres\nover SQLite for the job queue.\n");
+    fx.akashic("ok").arg("ingest").arg(&note).assert().success();
+}
+
+fn fake_page(fx: &Fixture) -> String {
+    std::fs::read_to_string(fx.kb().join("wiki/fake-page.md")).unwrap()
+}
+
+#[test]
+fn verify_validates_a_page_whose_quotes_are_found_in_the_source() {
+    let fx = Fixture::new();
+    ingest_postgres_note(&fx);
+    let calls_before = fx.fake_log().lines().count();
+
+    // The quote differs from the source in case, wrapping and emphasis only.
+    fx.akashic("ok")
+        .env("FAKE_QUOTE", "chose **postgres** over   SQLite")
+        .arg("verify")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("validated  wiki/fake-page.md (1 claims)"))
+        .stdout(predicate::str::contains("1 validated, 0 flagged"));
+
+    assert!(fake_page(&fx).contains("\nstate: validated\n"));
+    let index = std::fs::read_to_string(fx.kb().join("index.md")).unwrap();
+    assert!(index.contains("Fake page (validated)"), "{index}");
+    let log = std::fs::read_to_string(fx.kb().join("log.md")).unwrap();
+    assert!(log.contains("verify | fake-page | validated"), "{log}");
+    assert_eq!(fx.commits().last().unwrap(), "verify: fake-page validated");
+    fx.assert_clean();
+    fx.akashic("ok").arg("lint").assert().success();
+
+    // The checker is a new session that can read and nothing else.
+    let log = fx.fake_log();
+    let call = log.lines().nth(calls_before).expect("one verify call");
+    assert!(call.starts_with("-p Verify the knowledge base page `wiki/fake-page.md`"));
+    let flags = log.lines().skip(calls_before).collect::<Vec<_>>().join("\n");
+    assert!(flags.contains("--tools Read --permission-mode"), "{flags}");
+    assert!(flags.contains("--restricted"));
+    assert!(!flags.contains("--resume"));
+
+    // Nothing is left to verify, so Claude is not run again.
+    let calls = fx.fake_log().matches("-p Verify").count();
+    fx.akashic("ok")
+        .arg("verify")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("no draft pages to verify"));
+    assert_eq!(fx.fake_log().matches("-p Verify").count(), calls);
+}
+
+#[test]
+fn verify_flags_a_claim_the_checker_calls_unsupported() {
+    let fx = Fixture::new();
+    ingest_postgres_note(&fx);
+
+    fx.akashic("ok")
+        .env("FAKE_VERIFY", "unsupported")
+        .arg("verify")
+        .assert()
+        .code(1)
+        .stdout(predicate::str::contains("flagged    wiki/fake-page.md (1 problem(s) in 1 claims)"))
+        .stdout(predicate::str::contains("The source does not say this."));
+
+    assert!(fake_page(&fx).contains("\nstate: draft\n"));
+    let log = std::fs::read_to_string(fx.kb().join("log.md")).unwrap();
+    assert!(log.contains("verify | fake-page | flagged"), "{log}");
+    assert!(log.contains("- A fact — The source does not say this."), "{log}");
+    assert_eq!(
+        fx.commits().last().unwrap(),
+        "verify: fake-page flagged (1 problem(s))"
+    );
+    fx.assert_clean();
+}
+
+#[test]
+fn verify_does_not_trust_a_quote_that_is_not_in_the_source() {
+    let fx = Fixture::new();
+    ingest_postgres_note(&fx);
+
+    fx.akashic("ok")
+        .env("FAKE_QUOTE", "We chose MySQL over SQLite")
+        .args(["verify", "--json"])
+        .assert()
+        .code(1)
+        .stdout(predicate::str::contains("supporting quote is not in source"))
+        .stdout(predicate::str::contains(r#""validated": false"#));
+    assert!(fake_page(&fx).contains("\nstate: draft\n"));
+
+    fx.akashic("ok")
+        .env("FAKE_QUOTE", "Postgres")
+        .arg("verify")
+        .assert()
+        .code(1)
+        .stdout(predicate::str::contains("too short to prove the claim"));
+    assert!(fake_page(&fx).contains("\nstate: draft\n"));
+}
+
+#[test]
+fn verify_rejects_reports_that_check_nothing_or_cite_another_source() {
+    let fx = Fixture::new();
+    ingest_postgres_note(&fx);
+
+    fx.akashic("ok")
+        .env("FAKE_VERIFY", "empty")
+        .arg("verify")
+        .assert()
+        .code(1)
+        .stdout(predicate::str::contains("reported no claims for a page that has citations"));
+
+    fx.akashic("ok")
+        .env("FAKE_VERIFY", "wrong-source")
+        .env("FAKE_QUOTE", "We chose Postgres over SQLite")
+        .arg("verify")
+        .assert()
+        .code(1)
+        .stdout(predicate::str::contains("named source `other-source`, which this page does not list"));
+    assert!(fake_page(&fx).contains("\nstate: draft\n"));
+}
+
+#[test]
+fn verify_discards_edits_made_by_the_checker() {
+    let fx = Fixture::new();
+    ingest_postgres_note(&fx);
+    let commits = fx.commits().len();
+
+    fx.akashic("ok")
+        .env("FAKE_VERIFY", "tamper")
+        .env("FAKE_QUOTE", "We chose Postgres over SQLite")
+        .arg("verify")
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("the checker changed files"));
+
+    assert!(!fake_page(&fx).contains("sneaky edit"));
+    assert!(fake_page(&fx).contains("\nstate: draft\n"));
+    assert_eq!(fx.commits().len(), commits);
+    fx.assert_clean();
+}
+
+#[test]
+fn verify_accepts_named_pages_and_rejects_unknown_ones() {
+    let fx = Fixture::new();
+    ingest_postgres_note(&fx);
+
+    fx.akashic("ok")
+        .args(["verify", "no-such-page"])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("no page named `no-such-page`"));
+
+    fx.akashic("ok")
+        .env("FAKE_QUOTE", "We chose Postgres over SQLite")
+        .args(["verify", "wiki/fake-page.md"])
+        .assert()
+        .success();
+    assert!(fake_page(&fx).contains("\nstate: validated\n"));
+
+    // Naming a validated page checks it again; failing puts it back to draft.
+    fx.akashic("ok")
+        .env("FAKE_VERIFY", "unsupported")
+        .args(["verify", "fake-page"])
+        .assert()
+        .code(1);
+    assert!(fake_page(&fx).contains("\nstate: draft\n"));
+    let index = std::fs::read_to_string(fx.kb().join("index.md")).unwrap();
+    assert!(index.contains("Fake page (draft)"), "{index}");
+    fx.assert_clean();
+}
+
+#[test]
+fn verify_refuses_to_run_on_a_knowledge_base_with_lint_errors() {
+    let fx = Fixture::new();
+    std::fs::write(fx.kb().join("wiki/broken.md"), "no front matter").unwrap();
+    fx.git(&["add", "-A"]);
+    fx.git(&["commit", "-q", "-m", "broken page"]);
+
+    fx.akashic("ok")
+        .arg("verify")
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("lint error(s); fix them first"));
+    assert_eq!(fx.fake_log(), "", "Claude must not run");
+}
+
+#[test]
+fn ingest_puts_a_validated_page_back_to_draft_when_it_changes_it() {
+    let fx = Fixture::new();
+    ingest_postgres_note(&fx);
+    fx.akashic("ok")
+        .env("FAKE_QUOTE", "We chose Postgres over SQLite")
+        .arg("verify")
+        .assert()
+        .success();
+    assert!(fake_page(&fx).contains("\nstate: validated\n"));
+
+    // The fake agent rewrites the page and even claims it is validated.
+    let followup = fx.note("followup.md", "SQLite now handles 12 workers.\n");
+    fx.akashic("claims-validated")
+        .arg("ingest")
+        .arg(&followup)
+        .assert()
+        .success();
+
+    assert!(fake_page(&fx).contains("\nstate: draft\n"), "{}", fake_page(&fx));
+    let index = std::fs::read_to_string(fx.kb().join("index.md")).unwrap();
+    assert!(index.contains("Fake page (draft)"), "{index}");
+    fx.assert_clean();
+}
