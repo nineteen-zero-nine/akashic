@@ -1,0 +1,12 @@
+# Akashic knowledge base. This file marks the root of the knowledge base.
+version = 1
+
+[claude]
+# Claude Code binary to run. Default: "claude" from PATH.
+# bin = "claude"
+
+# Model alias or full name passed to Claude Code. Default: your Claude Code default.
+# model = "sonnet"
+
+# Spending cap in US dollars for each Claude run.
+# max_budget_usd = 2.0

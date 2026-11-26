@@ -1,0 +1,22 @@
+[package]
+name = "akashic"
+version = "0.1.0"
+edition = "2024"
+description = "Akashic command-line tool"
+
+[dependencies]
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive"] }
+html2text = "0.17.4"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+serde_yaml_ng = "0.10.0"
+sha2 = "0.11.2"
+toml = "1.2.3"
+ureq = "3.5.2"
+
+[dev-dependencies]
+assert_cmd = "2.2.2"
+predicates = "3.1.4"
+serde_json = "1.0.154"
+tempfile = "3.27.0"

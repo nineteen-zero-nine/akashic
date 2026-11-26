@@ -1,0 +1,129 @@
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, Result, bail};
+use serde::Deserialize;
+
+pub const CONFIG_FILE: &str = "akashic.toml";
+pub const SCHEMA_FILE: &str = "SCHEMA.md";
+pub const MANIFEST_FILE: &str = "sources.json";
+pub const INDEX_FILE: &str = "index.md";
+pub const LOG_FILE: &str = "log.md";
+pub const RAW_DIR: &str = "raw";
+pub const WIKI_DIR: &str = "wiki";
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Config {
+    pub version: u32,
+    pub claude: ClaudeConfig,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ClaudeConfig {
+    pub bin: Option<String>,
+    pub model: Option<String>,
+    pub max_budget_usd: Option<f64>,
+}
+
+#[derive(Debug)]
+pub struct Kb {
+    pub root: PathBuf,
+    pub config: Config,
+}
+
+impl Kb {
+    /// Locate the knowledge base: the explicit folder, else `$AKASHIC_KB`,
+    /// else the nearest parent of the current directory holding `akashic.toml`.
+    pub fn open(explicit: Option<&Path>) -> Result<Kb> {
+        let env = std::env::var_os("AKASHIC_KB").filter(|v| !v.is_empty());
+        let root = if let Some(dir) = explicit {
+            dir.to_path_buf()
+        } else if let Some(dir) = env {
+            PathBuf::from(dir)
+        } else {
+            let cwd = std::env::current_dir().context("reading the current directory")?;
+            cwd.ancestors()
+                .find(|dir| dir.join(CONFIG_FILE).is_file())
+                .map(Path::to_path_buf)
+                .with_context(|| {
+                    format!(
+                        "no knowledge base found: no {CONFIG_FILE} in {} or its parents \
+                         (run `akashic init`, or pass --kb)",
+                        cwd.display()
+                    )
+                })?
+        };
+        Kb::at(&root)
+    }
+
+    pub fn at(root: &Path) -> Result<Kb> {
+        let config_path = root.join(CONFIG_FILE);
+        if !config_path.is_file() {
+            bail!(
+                "{} is not a knowledge base (no {CONFIG_FILE})",
+                root.display()
+            );
+        }
+        let text = std::fs::read_to_string(&config_path)
+            .with_context(|| format!("reading {}", config_path.display()))?;
+        let config: Config =
+            toml::from_str(&text).with_context(|| format!("parsing {}", config_path.display()))?;
+        let root = root
+            .canonicalize()
+            .with_context(|| format!("resolving {}", root.display()))?;
+        Ok(Kb { root, config })
+    }
+
+    pub fn path(&self, rel: &str) -> PathBuf {
+        self.root.join(rel)
+    }
+}
+
+/// Current time as an ISO 8601 UTC timestamp, e.g. `2026-11-26T21:40:00Z`.
+pub fn utc_now() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    format_utc(secs)
+}
+
+fn format_utc(secs: i64) -> String {
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        rem / 3600,
+        rem % 3600 / 60,
+        rem % 60
+    )
+}
+
+/// Days since 1970-01-01 to a (year, month, day) in the Gregorian calendar.
+fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    (year, month, day)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_known_timestamps() {
+        assert_eq!(format_utc(0), "1970-01-01T00:00:00Z");
+        assert_eq!(format_utc(951_782_400), "2000-02-29T00:00:00Z");
+        assert_eq!(format_utc(1_795_815_605), "2026-11-27T21:40:05Z");
+    }
+}
