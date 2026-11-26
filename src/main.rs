@@ -6,6 +6,7 @@ mod init;
 mod kb;
 mod lint;
 mod page;
+mod registry;
 mod search;
 mod source;
 mod text;
@@ -14,18 +15,19 @@ mod verify;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use anyhow::{Context, Result};
-use clap::{Parser, Subcommand};
+use anyhow::{Context, Result, bail};
+use clap::{ArgAction, Parser, Subcommand};
 
 use crate::kb::Kb;
 
 #[derive(Debug, Parser)]
 #[command(name = "akashic", version, about, propagate_version = true)]
 struct Cli {
-    /// Knowledge base folder. Default: $AKASHIC_KB, else the nearest parent
-    /// folder containing akashic.toml
-    #[arg(long, global = true, value_name = "DIR")]
-    kb: Option<PathBuf>,
+    /// Knowledge base, by name (see `akashic kb`) or folder. Default:
+    /// $AKASHIC_KB, else the nearest parent folder containing akashic.toml.
+    /// `search` accepts it several times
+    #[arg(long, global = true, value_name = "NAME|DIR", action = ArgAction::Append)]
+    kb: Vec<String>,
 
     #[command(subcommand)]
     command: Command,
@@ -38,6 +40,14 @@ enum Command {
         /// Folder to create the knowledge base in
         #[arg(default_value = ".")]
         path: PathBuf,
+        /// Also give it this name, usable with --kb from any folder
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// Manage the names that --kb accepts
+    Kb {
+        #[command(subcommand)]
+        action: KbAction,
     },
     /// Capture a source and have Claude fold it into the wiki
     Ingest {
@@ -77,6 +87,9 @@ enum Command {
         /// Search archived pages too
         #[arg(long)]
         archived: bool,
+        /// Search every named knowledge base
+        #[arg(long)]
+        all_kbs: bool,
         /// Print the results as JSON
         #[arg(long)]
         json: bool,
@@ -99,6 +112,98 @@ enum Command {
     },
 }
 
+#[derive(Debug, Subcommand)]
+enum KbAction {
+    /// Give a knowledge base a name
+    Add {
+        /// Lowercase letters, digits and hyphens
+        name: String,
+        /// Its folder. Default: the knowledge base you are in
+        path: Option<PathBuf>,
+    },
+    /// Forget a name. The folder is not touched
+    Remove { name: String },
+    /// List the named knowledge bases
+    List {
+        /// Print the list as JSON
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+/// The one knowledge base a command works on.
+fn one_kb(given: &[String]) -> Result<Kb> {
+    match given {
+        [] => Kb::open(None),
+        [one] => Kb::open(Some(one)),
+        _ => bail!("this command works on one knowledge base; only `search` accepts --kb several times"),
+    }
+}
+
+/// The knowledge bases a search covers, each once.
+fn search_kbs(given: &[String], all: bool) -> Result<Vec<Kb>> {
+    if all {
+        if !given.is_empty() {
+            bail!("--all-kbs already covers every named knowledge base; drop --kb");
+        }
+        return registry::open_all();
+    }
+    if given.len() < 2 {
+        return Ok(vec![one_kb(given)?]);
+    }
+    let mut kbs: Vec<Kb> = Vec::new();
+    for value in given {
+        let kb = Kb::open(Some(value))?;
+        if !kbs.iter().any(|seen| seen.root == kb.root) {
+            kbs.push(kb);
+        }
+    }
+    Ok(kbs)
+}
+
+fn kb_command(action: KbAction, given: &[String]) -> Result<()> {
+    match action {
+        KbAction::Add { name, path } => {
+            let kb = match path {
+                Some(path) => Kb::at(&path)?,
+                None => one_kb(given)?,
+            };
+            if registry::add(&name, &kb.root)? {
+                println!("`{name}` now names {}", kb.root.display());
+            } else {
+                println!("`{name}` already names {}", kb.root.display());
+            }
+        }
+        KbAction::Remove { name } => {
+            let dir = registry::remove(&name)?;
+            println!("forgot `{name}`; the folder {} is untouched", dir.display());
+        }
+        KbAction::List { json } => {
+            let registry = registry::load()?;
+            let usable = |dir: &PathBuf| dir.join(kb::CONFIG_FILE).is_file();
+            if json {
+                let list: Vec<_> = registry
+                    .kb
+                    .iter()
+                    .map(|(name, dir)| {
+                        serde_json::json!({ "name": name, "path": dir, "usable": usable(dir) })
+                    })
+                    .collect();
+                println!("{}", serde_json::to_string_pretty(&list)?);
+            } else if registry.kb.is_empty() {
+                eprintln!("no knowledge bases are named yet; add one with `akashic kb add <name> [folder]`");
+            } else {
+                let width = registry.kb.keys().map(String::len).max().unwrap_or(0);
+                for (name, dir) in &registry.kb {
+                    let note = if usable(dir) { "" } else { "  (not a knowledge base)" };
+                    println!("{name:width$}  {}{note}", dir.display());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Exit codes: 0 success; 1 lint found errors, verify flagged a page, search
 /// matched nothing or the wiki does not answer the question; 2 the command
 /// failed.
@@ -115,13 +220,24 @@ fn main() -> ExitCode {
 
 fn run(cli: Cli) -> Result<ExitCode> {
     match cli.command {
-        Command::Init { path } => init::run(&path)?,
+        Command::Init { path, name } => {
+            // Find out that the name is taken before creating anything.
+            if let Some(name) = &name {
+                registry::check_free(name)?;
+            }
+            init::run(&path)?;
+            if let Some(name) = &name {
+                registry::add(name, &Kb::at(&path)?.root)?;
+                println!("named `{name}`; use it from anywhere with --kb {name}");
+            }
+        }
+        Command::Kb { action } => kb_command(action, &cli.kb)?,
         Command::Ingest { source, title } => {
-            let kb = Kb::open(cli.kb.as_deref())?;
+            let kb = one_kb(&cli.kb)?;
             ingest::run(&kb, &source, title.as_deref())?;
         }
         Command::Lint { json } => {
-            let kb = Kb::open(cli.kb.as_deref())?;
+            let kb = one_kb(&cli.kb)?;
             let report = lint::run(&kb, lint::Options { check_index: true })?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
@@ -133,7 +249,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             }
         }
         Command::Index => {
-            let kb = Kb::open(cli.kb.as_deref())?;
+            let kb = one_kb(&cli.kb)?;
             let was_clean = kb.root.join(".git").exists() && git::changed_paths(&kb.root)?.is_empty();
             lint::write_index(&kb)?;
             if was_clean && !git::changed_paths(&kb.root)?.is_empty() {
@@ -142,7 +258,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             println!("index.md is up to date");
         }
         Command::Verify { pages, fix, json } => {
-            let kb = Kb::open(cli.kb.as_deref())?;
+            let kb = one_kb(&cli.kb)?;
             let summary = verify::run(&kb, &pages, fix)?;
             let flagged = summary.results.iter().filter(|r| !r.validated).count();
             if json {
@@ -187,15 +303,16 @@ fn run(cli: Cli) -> Result<ExitCode> {
             query,
             limit,
             archived,
+            all_kbs,
             json,
         } => {
-            let kb = Kb::open(cli.kb.as_deref())?;
+            let kbs = search_kbs(&cli.kb, all_kbs)?;
             let query = query.join(" ");
-            let hits = search::run(&kb, &query, &search::Options { limit, archived })?;
+            let hits = search::run(&kbs, &query, &search::Options { limit, archived })?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&hits)?);
             } else {
-                print!("{}", search::render(&hits));
+                print!("{}", search::render(&hits, all_kbs || kbs.len() > 1));
             }
             if hits.is_empty() {
                 eprintln!("no pages match `{query}`");
@@ -203,7 +320,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             }
         }
         Command::Ask { question, json } => {
-            let kb = Kb::open(cli.kb.as_deref())?;
+            let kb = one_kb(&cli.kb)?;
             let answer = ask::run(&kb, &question.join(" "))?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&answer)?);
@@ -218,7 +335,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
         }
         Command::Guide { write: false } => print!("{}", kb::GUIDE),
         Command::Guide { write: true } => {
-            let kb = Kb::open(cli.kb.as_deref())?;
+            let kb = one_kb(&cli.kb)?;
             let was_clean = kb.root.join(".git").exists() && git::changed_paths(&kb.root)?.is_empty();
             let path = kb.path(kb::GUIDE_FILE);
             std::fs::write(&path, kb::GUIDE)

@@ -35,31 +35,57 @@ pub struct ClaudeConfig {
 pub struct Kb {
     pub root: PathBuf,
     pub config: Config,
+    /// What to call this knowledge base in output: its registered name when
+    /// it was chosen by name, else its folder.
+    pub label: String,
 }
 
 impl Kb {
-    /// Locate the knowledge base: the explicit folder, else `$AKASHIC_KB`,
-    /// else the nearest parent of the current directory holding `akashic.toml`.
-    pub fn open(explicit: Option<&Path>) -> Result<Kb> {
-        let env = std::env::var_os("AKASHIC_KB").filter(|v| !v.is_empty());
-        let root = if let Some(dir) = explicit {
-            dir.to_path_buf()
-        } else if let Some(dir) = env {
-            PathBuf::from(dir)
-        } else {
-            let cwd = std::env::current_dir().context("reading the current directory")?;
-            cwd.ancestors()
-                .find(|dir| dir.join(CONFIG_FILE).is_file())
-                .map(Path::to_path_buf)
-                .with_context(|| {
-                    format!(
-                        "no knowledge base found: no {CONFIG_FILE} in {} or its parents \
-                         (run `akashic init`, or pass --kb)",
-                        cwd.display()
-                    )
-                })?
-        };
-        Kb::at(&root)
+    /// Locate the knowledge base: the explicit name or folder, else
+    /// `$AKASHIC_KB`, else the nearest parent of the current directory
+    /// holding `akashic.toml`.
+    pub fn open(explicit: Option<&str>) -> Result<Kb> {
+        if let Some(given) = explicit {
+            return Kb::named_or_at(given);
+        }
+        if let Some(given) = std::env::var_os("AKASHIC_KB").filter(|v| !v.is_empty()) {
+            return match given.to_str() {
+                Some(given) => Kb::named_or_at(given),
+                None => Kb::at(Path::new(&given)),
+            };
+        }
+        let cwd = std::env::current_dir().context("reading the current directory")?;
+        let root = cwd
+            .ancestors()
+            .find(|dir| dir.join(CONFIG_FILE).is_file())
+            .with_context(|| {
+                format!(
+                    "no knowledge base found: no {CONFIG_FILE} in {} or its parents \
+                     (run `akashic init`, or pass --kb)",
+                    cwd.display()
+                )
+            })?;
+        Kb::at(root)
+    }
+
+    /// A registered name wins over a folder of the same name; write `./name`
+    /// to mean the folder.
+    fn named_or_at(given: &str) -> Result<Kb> {
+        if crate::page::is_slug(given) {
+            if let Some(dir) = crate::registry::load()?.kb.get(given) {
+                let mut kb = Kb::at(dir)
+                    .with_context(|| format!("opening the knowledge base named `{given}`"))?;
+                kb.label = given.to_string();
+                return Ok(kb);
+            }
+            if !Path::new(given).exists() {
+                bail!(
+                    "no knowledge base named `{given}` (see `akashic kb list`) and no folder \
+                     of that name here"
+                );
+            }
+        }
+        Kb::at(Path::new(given))
     }
 
     pub fn at(root: &Path) -> Result<Kb> {
@@ -77,11 +103,29 @@ impl Kb {
         let root = root
             .canonicalize()
             .with_context(|| format!("resolving {}", root.display()))?;
-        Ok(Kb { root, config })
+        let label = root.display().to_string();
+        Ok(Kb {
+            root,
+            config,
+            label,
+        })
     }
 
     pub fn path(&self, rel: &str) -> PathBuf {
         self.root.join(rel)
+    }
+
+    /// A path to `rel` that opens from where the command was run: `rel`
+    /// itself inside the knowledge base folder, the full path anywhere else.
+    pub fn shown_path(&self, rel: &str) -> String {
+        let here = std::env::current_dir()
+            .ok()
+            .and_then(|dir| dir.canonicalize().ok());
+        if here.as_deref() == Some(self.root.as_path()) {
+            rel.to_string()
+        } else {
+            self.path(rel).display().to_string()
+        }
     }
 
     /// Append a timestamped entry to `log.md`.

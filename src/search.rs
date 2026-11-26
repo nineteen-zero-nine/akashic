@@ -34,6 +34,13 @@ pub struct LineMatch {
 
 #[derive(Debug, Serialize)]
 pub struct Hit {
+    /// The knowledge base the page is in: its name, or its folder.
+    pub kb: String,
+    /// Full path of the page file.
+    pub file: String,
+    /// The path as printed: one that opens from the current directory.
+    #[serde(skip)]
+    pub shown: String,
     /// Path relative to the knowledge base root.
     pub page: String,
     pub slug: String,
@@ -47,17 +54,45 @@ pub struct Hit {
     pub matches: Vec<LineMatch>,
 }
 
-/// Rank wiki pages by keyword match, without calling Claude. Pages matching
-/// more of the query's words come first; title, slug and summary matches
-/// weigh more than body matches.
-pub fn run(kb: &Kb, query: &str, options: &Options) -> Result<Vec<Hit>> {
+/// Rank the wiki pages of one or more knowledge bases by keyword match,
+/// without calling Claude. Pages matching more of the query's words come
+/// first; title, slug and summary matches weigh more than body matches.
+pub fn run(kbs: &[Kb], query: &str, options: &Options) -> Result<Vec<Hit>> {
     let terms = terms(query);
     if terms.is_empty() {
         bail!("search needs at least one word");
     }
-    let phrase = (terms.len() > 1).then(|| query.to_lowercase().split_whitespace().collect::<Vec<_>>().join(" "));
+    let phrase = (terms.len() > 1).then(|| {
+        query
+            .to_lowercase()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    });
 
     let mut hits = Vec::new();
+    for kb in kbs {
+        collect(kb, &terms, phrase.as_deref(), options, &mut hits)?;
+    }
+    hits.sort_by(|a, b| {
+        b.terms_matched
+            .cmp(&a.terms_matched)
+            .then(b.score.cmp(&a.score))
+            .then(a.kb.cmp(&b.kb))
+            .then(a.slug.cmp(&b.slug))
+    });
+    hits.truncate(options.limit);
+    Ok(hits)
+}
+
+/// Add the matching pages of one knowledge base to `hits`.
+fn collect(
+    kb: &Kb,
+    terms: &[String],
+    phrase: Option<&str>,
+    options: &Options,
+    hits: &mut Vec<Hit>,
+) -> Result<()> {
     for page in page::load_wiki(kb)?.pages {
         let (title, summary, state) = match &page.meta {
             Ok(meta) => (meta.title.clone(), meta.summary.clone(), Some(meta.state)),
@@ -80,7 +115,7 @@ pub fn run(kb: &Kb, query: &str, options: &Options) -> Result<Vec<Hit>> {
 
         let mut score = 0;
         let mut terms_matched = 0;
-        for term in &terms {
+        for term in terms {
             let mut term_score = 0;
             if count(&title_lower, term) > 0 {
                 term_score += 8;
@@ -101,7 +136,7 @@ pub fn run(kb: &Kb, query: &str, options: &Options) -> Result<Vec<Hit>> {
         if terms_matched == 0 {
             continue;
         }
-        if let Some(phrase) = &phrase
+        if let Some(phrase) = phrase
             && (title_lower.contains(phrase)
                 || summary_lower.contains(phrase)
                 || lines.iter().any(|(_, _, lower)| lower.contains(phrase)))
@@ -122,6 +157,9 @@ pub fn run(kb: &Kb, query: &str, options: &Options) -> Result<Vec<Hit>> {
         matching.sort_by_key(|m| m.1);
 
         hits.push(Hit {
+            kb: kb.label.clone(),
+            file: kb.path(&page.rel).display().to_string(),
+            shown: kb.shown_path(&page.rel),
             page: page.rel,
             slug: page.slug,
             title,
@@ -139,21 +177,19 @@ pub fn run(kb: &Kb, query: &str, options: &Options) -> Result<Vec<Hit>> {
         });
     }
 
-    hits.sort_by(|a, b| {
-        b.terms_matched
-            .cmp(&a.terms_matched)
-            .then(b.score.cmp(&a.score))
-            .then(a.slug.cmp(&b.slug))
-    });
-    hits.truncate(options.limit);
-    Ok(hits)
+    Ok(())
 }
 
-pub fn render(hits: &[Hit]) -> String {
+/// `labelled` puts the knowledge base in front of each page, for a search
+/// over several of them.
+pub fn render(hits: &[Hit], labelled: bool) -> String {
     let mut out = String::new();
     for hit in hits {
         let state = hit.state.map_or("invalid front matter", State::as_str);
-        out.push_str(&format!("{} — {} ({state})\n", hit.page, hit.title));
+        if labelled {
+            out.push_str(&format!("[{}] ", hit.kb));
+        }
+        out.push_str(&format!("{} — {} ({state})\n", hit.shown, hit.title));
         if !hit.summary.is_empty() {
             out.push_str(&format!("  {}\n", hit.summary));
         }

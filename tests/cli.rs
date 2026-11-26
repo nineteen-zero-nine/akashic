@@ -45,7 +45,9 @@ impl Fixture {
             .env("AKASHIC_CLAUDE_BIN", fake)
             .env("FAKE_MODE", mode)
             .env("FAKE_LOG", self.dir.path().join("fake.log"))
-            .env("FAKE_STATE", self.dir.path().join("fake.state"));
+            .env("FAKE_STATE", self.dir.path().join("fake.state"))
+            // Never the developer's own list of knowledge bases.
+            .env("AKASHIC_CONFIG", self.dir.path().join("config.toml"));
         isolate_git(&mut cmd);
         cmd
     }
@@ -1201,10 +1203,12 @@ fn guide_is_written_by_init_and_printed_anywhere() {
         "--archived",
         "--fix",
         "--title",
+        "--all-kbs",
+        "akashic kb list",
     ] {
         assert!(written.contains(needle), "the guide should mention {needle}");
     }
-    assert!(written.lines().count() <= 60, "the guide should stay short");
+    assert!(written.lines().count() <= 65, "the guide should stay short");
     assert_eq!(fx.fake_log(), "");
 }
 
@@ -1235,4 +1239,310 @@ fn guide_write_restores_the_guide_and_commits_it() {
         .args(["guide", "--write"])
         .assert()
         .code(2);
+}
+
+/// The folder as akashic prints it: with symlinks resolved.
+fn real(path: &Path) -> String {
+    path.canonicalize().unwrap().display().to_string()
+}
+
+#[test]
+fn kb_names_can_be_added_used_from_anywhere_and_removed() {
+    let fx = Fixture::new();
+    let root = real(&fx.kb());
+    let elsewhere = fx.dir.path();
+
+    fx.akashic("ok")
+        .args(["kb", "list"])
+        .assert()
+        .success()
+        .stdout("")
+        .stderr(predicate::str::contains("no knowledge bases are named yet"));
+
+    // Inside the knowledge base, the folder can be left out.
+    fx.akashic("ok")
+        .args(["kb", "add", "work"])
+        .assert()
+        .success()
+        .stdout(format!("`work` now names {root}\n"));
+    fx.akashic("ok")
+        .args(["kb", "add", "work"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("already names"));
+    fx.akashic("ok")
+        .current_dir(elsewhere)
+        .args(["kb", "list"])
+        .assert()
+        .success()
+        .stdout(format!("work  {root}\n"));
+
+    // The name works with --kb and with AKASHIC_KB.
+    fx.akashic("ok")
+        .current_dir(elsewhere)
+        .args(["--kb", "work", "lint"])
+        .assert()
+        .success();
+    fx.akashic("ok")
+        .current_dir(elsewhere)
+        .env("AKASHIC_KB", "work")
+        .arg("lint")
+        .assert()
+        .success();
+    // A folder path still works, and `./kb` means the folder even if `kb` were a name.
+    fx.akashic("ok")
+        .current_dir(elsewhere)
+        .args(["--kb", "kb", "lint"])
+        .assert()
+        .success();
+
+    fx.akashic("ok")
+        .current_dir(elsewhere)
+        .args(["--kb", "nope", "lint"])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("no knowledge base named `nope`"));
+
+    fx.akashic("ok")
+        .args(["kb", "remove", "work"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("forgot `work`"));
+    assert!(fx.kb().join("akashic.toml").exists(), "removing a name deletes nothing");
+    fx.akashic("ok")
+        .current_dir(elsewhere)
+        .args(["--kb", "work", "lint"])
+        .assert()
+        .code(2);
+    fx.akashic("ok").args(["kb", "remove", "work"]).assert().code(2);
+}
+
+#[test]
+fn kb_add_rejects_bad_names_taken_names_and_folders_that_are_not_knowledge_bases() {
+    let fx = Fixture::new();
+    let elsewhere = fx.dir.path();
+    fx.akashic("ok").args(["kb", "add", "work"]).assert().success();
+
+    fx.akashic("ok")
+        .args(["kb", "add", "My_KB"])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("lowercase letters, digits and hyphens"));
+
+    fx.akashic("ok")
+        .current_dir(elsewhere)
+        .args(["kb", "add", "other", "."])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("is not a knowledge base"));
+
+    // A second knowledge base cannot take a name in use; init says so before creating anything.
+    fx.akashic("ok")
+        .current_dir(elsewhere)
+        .args(["init", "kb2", "--name", "work"])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("`work` is already the name of"));
+    assert!(!elsewhere.join("kb2").exists());
+
+    fx.akashic("ok")
+        .current_dir(elsewhere)
+        .args(["init", "kb2", "--name", "home"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("named `home`"));
+    fx.akashic("ok")
+        .current_dir(elsewhere)
+        .args(["kb", "add", "work", "kb2"])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("`work` is already the name of"));
+
+    let out = fx
+        .akashic("ok")
+        .args(["kb", "list", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let list: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(list[0]["name"], "home");
+    assert_eq!(list[0]["path"], real(&elsewhere.join("kb2")));
+    assert_eq!(list[0]["usable"], true);
+    assert_eq!(list[1]["name"], "work");
+}
+
+/// Two named knowledge bases, `alpha` (the fixture's) and `beta`, each with pages.
+fn two_knowledge_bases(fx: &Fixture) -> (String, String) {
+    let beta = fx.dir.path().join("kb2");
+    fx.akashic("ok").args(["kb", "add", "alpha"]).assert().success();
+    fx.akashic("ok")
+        .current_dir(fx.dir.path())
+        .args(["init", "kb2", "--name", "beta"])
+        .assert()
+        .success();
+    queue_pages(fx);
+    std::fs::write(
+        beta.join("wiki/print-queue.md"),
+        "---\ntitle: Print queue\nsummary: How the office printer queue is cleared.\nstate: draft\nsources: []\n---\nRestart the spooler.\n",
+    )
+    .unwrap();
+    (real(&fx.kb()), real(&beta))
+}
+
+#[test]
+fn search_covers_several_knowledge_bases_and_labels_each_result() {
+    let fx = Fixture::new();
+    let (alpha, beta) = two_knowledge_bases(&fx);
+    let elsewhere = fx.dir.path();
+
+    for args in [
+        vec!["search", "queue", "--kb", "alpha", "--kb", "beta", "--kb", "alpha"],
+        vec!["search", "queue", "--all-kbs"],
+    ] {
+        let out = fx
+            .akashic("ok")
+            .current_dir(elsewhere)
+            .args(&args)
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        let out = String::from_utf8(out).unwrap();
+        let heads: Vec<&str> = out.lines().filter(|l| l.starts_with('[')).collect();
+        // One ranking across both: title-and-slug matches first, whichever knowledge base they are in.
+        assert_eq!(
+            heads,
+            [
+                format!("[alpha] {alpha}/wiki/job-queue.md — Job queue (validated)"),
+                format!("[beta] {beta}/wiki/print-queue.md — Print queue (draft)"),
+                format!("[alpha] {alpha}/wiki/storage-decision.md — Storage decision (draft)"),
+            ],
+            "{out}"
+        );
+    }
+
+    let out = fx
+        .akashic("ok")
+        .current_dir(elsewhere)
+        .args(["search", "printer", "--all-kbs", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let hits: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(hits.as_array().unwrap().len(), 1);
+    assert_eq!(hits[0]["kb"], "beta");
+    assert_eq!(hits[0]["page"], "wiki/print-queue.md");
+    assert_eq!(hits[0]["file"], format!("{beta}/wiki/print-queue.md"));
+
+    fx.akashic("ok")
+        .current_dir(elsewhere)
+        .args(["search", "kubernetes", "--all-kbs"])
+        .assert()
+        .code(1);
+    assert_eq!(fx.fake_log(), "");
+}
+
+#[test]
+fn search_in_one_knowledge_base_prints_paths_that_open_from_where_it_runs() {
+    let fx = Fixture::new();
+    let (alpha, _) = two_knowledge_bases(&fx);
+
+    // From elsewhere the full path is needed; no label for a single knowledge base.
+    fx.akashic("ok")
+        .current_dir(fx.dir.path())
+        .args(["--kb", "alpha", "search", "queue", "--limit", "1"])
+        .assert()
+        .success()
+        .stdout(predicate::str::starts_with(format!(
+            "{alpha}/wiki/job-queue.md — Job queue (validated)\n"
+        )));
+    // Inside the knowledge base the short path is enough, and beta is not searched.
+    fx.akashic("ok")
+        .args(["search", "queue"])
+        .assert()
+        .success()
+        .stdout(predicate::str::starts_with("wiki/job-queue.md — Job queue (validated)\n"))
+        .stdout(predicate::str::contains("print-queue").not());
+}
+
+#[test]
+fn search_all_kbs_skips_a_missing_knowledge_base_with_a_warning() {
+    let fx = Fixture::new();
+    let (_, beta) = two_knowledge_bases(&fx);
+    std::fs::remove_dir_all(&beta).unwrap();
+
+    fx.akashic("ok")
+        .current_dir(fx.dir.path())
+        .args(["search", "queue", "--all-kbs"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("[alpha] "))
+        .stderr(predicate::str::contains("warning: skipping `beta`"));
+    fx.akashic("ok")
+        .args(["kb", "list"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("(not a knowledge base)"));
+
+    // Asked for by name, a missing knowledge base is an error.
+    fx.akashic("ok")
+        .current_dir(fx.dir.path())
+        .args(["search", "queue", "--kb", "alpha", "--kb", "beta"])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("opening the knowledge base named `beta`"));
+}
+
+#[test]
+fn several_knowledge_bases_are_refused_where_they_make_no_sense() {
+    let fx = Fixture::new();
+    two_knowledge_bases(&fx);
+
+    fx.akashic("ok")
+        .args(["lint", "--kb", "alpha", "--kb", "beta"])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("works on one knowledge base"));
+    fx.akashic("ok")
+        .args(["ask", "anything", "--kb", "alpha", "--kb", "beta"])
+        .assert()
+        .code(2);
+    fx.akashic("ok")
+        .args(["search", "queue", "--all-kbs", "--kb", "alpha"])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("drop --kb"));
+    assert_eq!(fx.fake_log(), "");
+
+    // With no names at all, --all-kbs has nothing to search.
+    let empty = Fixture::new();
+    empty
+        .akashic("ok")
+        .args(["search", "queue", "--all-kbs"])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("no knowledge bases are named yet"));
+}
+
+#[test]
+fn ask_from_elsewhere_prints_full_page_paths() {
+    let fx = Fixture::new();
+    ingest_postgres_note(&fx);
+    fx.akashic("ok").args(["kb", "add", "work"]).assert().success();
+
+    fx.akashic("ok")
+        .current_dir(fx.dir.path())
+        .env("FAKE_QUOTE", PAGE_QUOTE)
+        .args(["--kb", "work", "ask", "What did we choose?"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(format!(
+            "  {}/wiki/fake-page.md (draft, not verified)",
+            real(&fx.kb())
+        )));
 }

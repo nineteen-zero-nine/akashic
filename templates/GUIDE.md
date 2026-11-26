@@ -3,8 +3,9 @@
 This folder is a knowledge base managed by the `akashic` CLI. Read it and add
 to it through the CLI; never edit, move or delete files here yourself.
 
-Run the commands inside this folder, or from anywhere with `--kb <folder>` or
-`AKASHIC_KB=<folder>`.
+Run the commands inside this folder, or from anywhere with `--kb <name or
+folder>` or `AKASHIC_KB=<name or folder>`. `akashic kb list` shows the named
+knowledge bases on this machine. Each one covers its own domain.
 
 ## Reading
 
@@ -15,8 +16,11 @@ Run the commands inside this folder, or from anywhere with `--kb <folder>` or
 
 - Start with `search` when you know the terms. It prints each page's path,
   title, state and summary, and the matching lines with their line numbers.
-  Then read the pages you need at `wiki/<slug>.md`; paths are relative to this
-  folder. `index.md` lists every page.
+  Then read the pages you need at the paths it prints. `index.md` lists every
+  page.
+- To search several knowledge bases at once, repeat `--kb` or pass
+  `--all-kbs`. Each result then starts with its knowledge base in brackets.
+  Every other command works on one knowledge base.
 - Use `ask` when the answer is spread over several pages or you do not know
   the terms. It prints the answer and the pages it rests on.
 - If `search` finds nothing, try other words or `ask` before concluding the
@@ -39,7 +43,7 @@ Run the commands inside this folder, or from anywhere with `--kb <folder>` or
   into the wiki. To record something you learned:
   `echo "what you learned" | akashic ingest - --title "short name"`.
 - When `ask` shows the knowledge base lacks something and you find it
-  elsewhere, ingest it.
+  elsewhere, ingest it into the knowledge base whose domain it belongs to.
 - `akashic verify` checks draft pages against their sources; `--fix` also
   corrects the claims it flags.
 - `akashic lint` checks the structure without calling Claude.

@@ -15,6 +15,11 @@ const ANSWER_SCHEMA: &str = r#"{"type":"object","properties":{"answered":{"type"
 /// A page the answer rests on.
 #[derive(Debug, Serialize)]
 pub struct PageRef {
+    /// Full path of the page file.
+    pub file: String,
+    /// The path as printed: one that opens from the current directory.
+    #[serde(skip)]
+    pub shown: String,
     /// Path relative to the knowledge base root.
     pub page: String,
     pub slug: String,
@@ -193,6 +198,8 @@ fn evaluate(kb: &Kb, wiki: &Wiki, report: &Value) -> Result<(Answer, Vec<String>
                 .with_context(|| format!("reading {}", page.rel))?;
             page_text.insert(&page.slug, normalize(&raw));
             answer.pages.push(PageRef {
+                file: kb.path(&page.rel).display().to_string(),
+                shown: kb.shown_path(&page.rel),
                 page: page.rel.clone(),
                 slug: page.slug.clone(),
                 title: page
@@ -240,7 +247,7 @@ pub fn render(answer: &Answer) -> String {
                 Some(State::Archived) => "archived",
                 None => "invalid front matter",
             };
-            out.push_str(&format!("  {} ({state})\n", page.page));
+            out.push_str(&format!("  {} ({state})\n", page.shown));
         }
     }
     out
