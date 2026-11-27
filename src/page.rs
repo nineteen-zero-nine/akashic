@@ -4,6 +4,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::kb::{self, Kb};
+use crate::relation::{self, Relation};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -42,6 +43,10 @@ pub struct Page {
     pub links: BTreeSet<String>,
     /// Source ids this page cites with `[src:id]`.
     pub cites: BTreeSet<String>,
+    /// The usable lines of the page's `## Relations` section.
+    pub relations: Vec<Relation>,
+    /// What is wrong with the `## Relations` section, one entry per problem.
+    pub relation_problems: Vec<String>,
 }
 
 pub struct Wiki {
@@ -115,12 +120,18 @@ fn parse_page(slug: &str, rel: String, text: &str) -> Page {
         Err(problem) => (Err(problem), text),
     };
     let prose = prose_only(body);
+    // `body` is a slice of `text`, so this is the file line it starts on.
+    let body_start = body.as_ptr() as usize - text.as_ptr() as usize;
+    let first_line = 1 + text[..body_start].matches('\n').count();
+    let (relations, relation_problems) = relation::parse(slug, &prose, first_line);
     Page {
         slug: slug.to_string(),
         rel,
         meta,
         links: wikilinks(&prose),
         cites: citations(&prose),
+        relations,
+        relation_problems,
     }
 }
 
@@ -198,7 +209,8 @@ fn parse_meta(yaml: &str) -> Result<Meta, String> {
 }
 
 /// The body without fenced code blocks and inline code, so that code such as
-/// `[[ -f file ]]` is not mistaken for a link.
+/// `[[ -f file ]]` is not mistaken for a link. A line of code becomes an empty
+/// line, so line numbers stay those of the body.
 fn prose_only(body: &str) -> String {
     let mut out = String::with_capacity(body.len());
     let mut fence: Option<&str> = None;
@@ -208,10 +220,12 @@ fn prose_only(body: &str) -> String {
             if trimmed.starts_with(marker) {
                 fence = None;
             }
+            out.push('\n');
             continue;
         }
         if let Some(marker) = ["```", "~~~"].into_iter().find(|m| trimmed.starts_with(m)) {
             fence = Some(marker);
+            out.push('\n');
             continue;
         }
         let mut in_code = false;
@@ -246,7 +260,7 @@ pub fn wikilinks(prose: &str) -> BTreeSet<String> {
 }
 
 /// Source ids in `[src:id]` and `[src:id, other-id]`.
-fn citations(prose: &str) -> BTreeSet<String> {
+pub fn citations(prose: &str) -> BTreeSet<String> {
     let mut cites = BTreeSet::new();
     for line in prose.lines() {
         let mut rest = line;
@@ -298,6 +312,17 @@ mod tests {
         ));
         assert!(p.links.is_empty(), "{:?}", p.links);
         assert_eq!(p.cites.into_iter().collect::<Vec<_>>(), ["real"]);
+    }
+
+    #[test]
+    fn relations_keep_their_file_line_numbers_past_code_blocks() {
+        let p = page(&format!(
+            "{FRONT}Intro.\n```\n## Relations\n- causes [[fenced]]\n```\n## Relations\n- causes [[other]] [src:a-1]\n- sideways [[other]]\n"
+        ));
+        assert_eq!(p.relations.len(), 1);
+        assert_eq!((p.relations[0].target.as_str(), p.relations[0].line), ("other", 13));
+        assert_eq!(p.relation_problems.len(), 1);
+        assert!(p.relation_problems[0].starts_with("line 14: unknown relation `sideways`"));
     }
 
     #[test]

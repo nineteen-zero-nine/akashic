@@ -13,14 +13,14 @@ knowledge bases on this machine. Each one covers its own domain.
 |---|---|---|
 | Pages on a topic | `akashic search <words>` | none, instant |
 | An answer | `akashic ask "<question>"` | one Claude run, a few seconds |
+| What affects what, and feedback loops | `akashic map` | none, instant |
+| One page's causes and effects | `akashic map <page>` | none, instant |
 
 - Start with `search` when you know the terms. It prints each page's path,
   title, state and summary, and the matching lines with their line numbers.
-  Then read the pages you need at the paths it prints. `index.md` lists every
-  page.
-- To search several knowledge bases at once, repeat `--kb` or pass
-  `--all-kbs`. Each result then starts with its knowledge base in brackets.
-  Every other command works on one knowledge base.
+  Read the pages you need at those paths. `index.md` lists every page.
+- To search several knowledge bases, repeat `--kb` or pass `--all-kbs`; each
+  result then names its knowledge base. Other commands work on one.
 - Use `ask` when the answer is spread over several pages or you do not know
   the terms. It prints the answer and the pages it rests on.
 - If `search` finds nothing, try other words or `ask` before concluding the
@@ -57,9 +57,9 @@ and commit their own work.
 ## Exit codes
 
 - `0`: success.
-- `1`: a negative result. `search` matched nothing, `ask` found that the
-  knowledge base does not answer the question, `lint` found errors, or
-  `verify` flagged a page.
+- `1`: a negative result. `search` matched nothing, `map` found no relations,
+  `ask` found that the knowledge base does not answer the question, `lint`
+  found errors, or `verify` flagged a page.
 - `2`: the command failed. The reason is on stderr.
 
-`search`, `ask`, `lint` and `verify` take `--json`.
+`search`, `ask`, `map`, `lint` and `verify` take `--json`.

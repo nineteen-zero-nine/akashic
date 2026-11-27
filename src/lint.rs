@@ -156,6 +156,10 @@ fn check_pages(pages: &[Page], sources: &[Source], report: &mut Report) {
                 report.error(&page.rel, format!("cites unknown source [src:{id}]"));
             }
         }
+        // A relation to a page that does not exist is a broken link, above.
+        for problem in &page.relation_problems {
+            report.error(&page.rel, problem.clone());
+        }
 
         let meta = match &page.meta {
             Ok(meta) => meta,

@@ -50,6 +50,22 @@ that breaks them is rolled back.
 - Link pages with `[[slug]]`. Link only to pages that exist.
 - Every page should be linked from at least one other page.
 
+## Relations
+
+- When a source says that the subject of one page affects the subject of
+  another, record it on the first page under a `## Relations` heading, one
+  line per relation: `- <type> [[slug]]: why [src:<source-id>]`.
+- Use these types and no others:
+  - `causes`: this page's subject brings the target about or increases it.
+  - `depends-on`: this page's subject needs the target to work or to exist.
+  - `reinforces`: more of this page's subject means more of the target.
+  - `balances`: this page's subject limits or counteracts the target.
+  - `delays`: this page's subject slows the target down or postpones it.
+- A relation is a claim, so cite it. One that you reasoned out, and that no
+  source states, starts its explanation with "Inference:" instead.
+- `akashic map` reads these lines to find feedback loops and what each page
+  affects. Put no other list under that heading.
+
 ## Updating
 
 - Search before writing. Update an existing page in preference to creating a

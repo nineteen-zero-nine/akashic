@@ -76,6 +76,14 @@ impl Fixture {
         assert_eq!(self.git(&["status", "--porcelain"]), "");
     }
 
+    /// Nothing changed but the pages a test wrote into `wiki/` itself.
+    fn assert_clean_except_pages(&self) {
+        let status = self.git(&["status", "--porcelain", "--untracked-files=all"]);
+        for line in status.lines() {
+            assert!(line.starts_with("?? wiki/"), "unexpected change: {line}");
+        }
+    }
+
     /// A file outside the knowledge base to ingest.
     fn note(&self, name: &str, content: &str) -> PathBuf {
         let path = self.dir.path().join(name);
@@ -1210,6 +1218,7 @@ fn guide_is_written_by_init_and_printed_anywhere() {
         "--all-kbs",
         "akashic kb list",
         "akashic sync",
+        "akashic map",
     ] {
         assert!(written.contains(needle), "the guide should mention {needle}");
     }
@@ -1838,4 +1847,319 @@ fn init_reports_what_is_left_to_do_when_github_refuses() {
         .code(2)
         .stderr(predicate::str::contains("must be a GitHub organization or user name"));
     assert!(!elsewhere.join("bad-owner").exists());
+}
+
+/// A page whose body is a `## Relations` section. The first relation is on
+/// line 11 of the file.
+fn relations_page(fx: &Fixture, slug: &str, title: &str, state: &str, relations: &[&str]) {
+    let mut body = format!("# {title}\n\n## Relations\n\n");
+    for relation in relations {
+        body.push_str(&format!("- {relation}\n"));
+    }
+    write_page(fx, slug, title, "About it.", state, &body);
+}
+
+/// Deploys cause incidents, incidents add review, review slows deploys down:
+/// a loop. Reviewers feed it from outside, and an archived page hangs off it.
+fn deploy_pages(fx: &Fixture) {
+    relations_page(
+        fx,
+        "deploy-frequency",
+        "Deploy frequency",
+        "validated",
+        &["causes [[incidents]]: More deploys, more incidents [src:s-1]."],
+    );
+    relations_page(
+        fx,
+        "incidents",
+        "Incidents",
+        "draft",
+        &["causes [[review-gate]]: Each incident adds a check [src:s-1]."],
+    );
+    relations_page(
+        fx,
+        "review-gate",
+        "Review gate",
+        "draft",
+        &[
+            "delays [[deploy-frequency]]: Inference: reviews queue up.",
+            "depends-on [[reviewers|the reviewers]]: Needs people [src:s-1].",
+        ],
+    );
+    write_page(fx, "reviewers", "Reviewers", "About them.", "draft", "People.\n");
+    write_page(fx, "lonely", "Lonely", "About nothing.", "draft", "See [[reviewers]].\n");
+    relations_page(
+        fx,
+        "old-gate",
+        "Old gate",
+        "archived",
+        &["balances [[incidents]]: The old gate caught them [src:s-1]."],
+    );
+}
+
+const DEPLOY_LOOP: &str = "  balancing, with a delay, partly inferred: \
+                           deploy-frequency → incidents → review-gate → deploy-frequency\n";
+
+#[test]
+fn lint_checks_the_lines_of_a_relations_section() {
+    let fx = Fixture::new();
+    write_page(&fx, "b", "B", "About b.", "draft", "See [[a]].\n");
+    relations_page(
+        &fx,
+        "a",
+        "A",
+        "draft",
+        &[
+            "improves [[b]]: Inference: it helps.",
+            "causes [[b]]: Nobody said so.",
+            "causes [[a]]: Inference: itself.",
+            "causes [[ghost]]: Inference: gone.",
+            "balances [[b]]: Inference: it holds b back.",
+        ],
+    );
+
+    let assert = fx.akashic("ok").arg("lint").assert().code(1);
+    let out = String::from_utf8_lossy(&assert.get_output().stdout).into_owned();
+    for expected in [
+        "error  wiki/a.md: line 11: unknown relation `improves`; write `- <type> [[slug]]: why [src:id]` with one of these types: causes, depends-on, reinforces, balances, delays\n",
+        "error  wiki/a.md: line 12: relation `causes [[b]]` has no citation",
+        "error  wiki/a.md: line 13: a page cannot have a relation to itself",
+        "error  wiki/a.md: broken link [[ghost]]: no such page",
+    ] {
+        assert!(out.contains(expected), "missing {expected:?} in:\n{out}");
+    }
+    assert!(!out.contains("line 15"), "the valid relation is not reported:\n{out}");
+    assert!(out.contains("5 error(s)"), "four relation errors and a stale index:\n{out}");
+
+    relations_page(&fx, "a", "A", "draft", &["balances [[b]]: Inference: it holds b back."]);
+    fx.akashic("ok").arg("index").assert().success();
+    fx.akashic("ok").arg("lint").assert().success();
+}
+
+#[test]
+fn ingest_and_verify_tell_the_agent_how_relations_work() {
+    let fx = Fixture::new();
+    ingest_postgres_note(&fx);
+    let log = fx.fake_log();
+    assert!(log.contains("under a `## Relations` heading"), "{log}");
+    assert!(log.contains("written `- <type> [[slug]]: why [src:decision-"), "{log}");
+    assert!(log.contains("   - `depends-on`: this page's subject needs the target"), "{log}");
+    assert!(log.contains("   - `delays`: "), "{log}");
+
+    fx.akashic("ok")
+        .env("FAKE_QUOTE", "chose Postgres over SQLite")
+        .arg("verify")
+        .assert()
+        .success();
+    assert!(fx.fake_log().contains("A line under a `## Relations` heading"));
+
+    // A new knowledge base gets the same rules in its schema.
+    let schema = std::fs::read_to_string(fx.kb().join("SCHEMA.md")).unwrap();
+    assert!(schema.contains("## Relations"));
+    assert!(schema.contains("`akashic map`"));
+}
+
+#[test]
+fn map_shows_loops_and_the_pages_with_the_most_influence_without_calling_claude() {
+    let fx = Fixture::new();
+    deploy_pages(&fx);
+
+    let expected = format!(
+        "4 relation(s) between 4 page(s)\n\
+         \n\
+         Loops, each arrow reading \"affects\":\n\
+         {DEPLOY_LOOP}\
+         \n\
+         Most influence:\n  \
+           wiki/reviewers.md — Reviewers: affects 3 page(s), 1 directly\n  \
+           wiki/deploy-frequency.md — Deploy frequency: affects 2 page(s), 1 directly\n  \
+           wiki/incidents.md — Incidents: affects 2 page(s), 1 directly\n  \
+           wiki/review-gate.md — Review gate: affects 2 page(s), 1 directly\n"
+    );
+    fx.akashic("ok").arg("map").assert().success().stdout(expected).stderr("");
+
+    // The archived page joins in only when asked.
+    fx.akashic("ok")
+        .args(["map", "--archived"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("5 relation(s) between 5 page(s)"))
+        .stdout(predicate::str::contains("wiki/old-gate.md — Old gate: affects 3 page(s), 1 directly"));
+    assert_eq!(fx.fake_log(), "", "map must not call Claude");
+    fx.assert_clean_except_pages();
+}
+
+#[test]
+fn map_shows_what_one_page_affects_and_what_affects_it() {
+    let fx = Fixture::new();
+    deploy_pages(&fx);
+
+    let expected = format!(
+        "wiki/review-gate.md — Review gate (draft)\n\
+         \n\
+         Affects:\n  \
+           review-gate delays deploy-frequency — Inference: reviews queue up. (wiki/review-gate.md:11)\n\
+         \n\
+         Affected by:\n  \
+           incidents causes review-gate — Each incident adds a check [src:s-1]. (wiki/incidents.md:11)\n  \
+           review-gate depends-on reviewers — Needs people [src:s-1]. (wiki/review-gate.md:12)\n\
+         \n\
+         Downstream, 2 page(s): deploy-frequency, incidents\n\
+         \n\
+         Upstream, 3 page(s): deploy-frequency, incidents, reviewers\n\
+         \n\
+         Loops, each arrow reading \"affects\":\n\
+         {DEPLOY_LOOP}"
+    );
+    fx.akashic("ok").args(["map", "review-gate"]).assert().success().stdout(expected.clone());
+    // A path works as well as a slug.
+    fx.akashic("ok").args(["map", "wiki/review-gate.md"]).assert().success().stdout(expected);
+
+    // A page outside the loop: it affects, and nothing affects it.
+    fx.akashic("ok")
+        .args(["map", "reviewers"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Affects:\n  review-gate depends-on reviewers"))
+        .stdout(predicate::str::contains("Downstream, 3 page(s): deploy-frequency, incidents, review-gate"))
+        .stdout(predicate::str::contains("Affected by").not())
+        .stdout(predicate::str::contains("Upstream").not())
+        .stdout(predicate::str::contains("Loops").not());
+
+    fx.akashic("ok")
+        .args(["map", "lonely"])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("no relations involve `lonely`"));
+    fx.akashic("ok")
+        .args(["map", "nowhere"])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("no page named `nowhere`"));
+    fx.akashic("ok")
+        .args(["map", "old-gate"])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("`old-gate` is archived; pass --archived"));
+    fx.akashic("ok")
+        .args(["map", "old-gate", "--archived"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("  old-gate balances incidents — The old gate caught them"));
+}
+
+#[test]
+fn map_prints_json_and_mermaid() {
+    let fx = Fixture::new();
+    deploy_pages(&fx);
+
+    let out = fx.akashic("ok").args(["map", "--json"]).assert().success().get_output().stdout.clone();
+    let map: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(map["pages"], 4);
+    assert_eq!(map["lint_problems"], 0);
+    assert_eq!(map["relations"].as_array().unwrap().len(), 4);
+    assert_eq!(
+        map["relations"][2],
+        serde_json::json!({
+            "from": "review-gate",
+            "kind": "delays",
+            "to": "deploy-frequency",
+            "note": "Inference: reviews queue up.",
+            "sources": [],
+            "inferred": true,
+            "page": "wiki/review-gate.md",
+            "line": 11,
+        })
+    );
+    assert_eq!(map["relations"][3]["kind"], "depends-on");
+    assert_eq!(map["relations"][3]["sources"], serde_json::json!(["s-1"]));
+    assert_eq!(
+        map["loops"],
+        serde_json::json!([{
+            "kind": "balancing",
+            "delayed": true,
+            "inferred": true,
+            "pages": ["deploy-frequency", "incidents", "review-gate"],
+        }])
+    );
+    assert_eq!(map["loops_cut_short"], false);
+    assert_eq!(map["influence"][0]["slug"], "reviewers");
+    assert_eq!(map["influence"][0]["page"], "wiki/reviewers.md");
+    assert_eq!(map["influence"][0]["reach"], 3);
+    assert_eq!(map["influence"][0]["direct"], 1);
+
+    let out = fx
+        .akashic("ok")
+        .args(["map", "incidents", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let focus: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(focus["page"]["slug"], "incidents");
+    assert_eq!(focus["page"]["state"], "draft");
+    assert_eq!(focus["affects"][0]["to"], "review-gate");
+    assert_eq!(focus["affected_by"][0]["from"], "deploy-frequency");
+    assert_eq!(focus["downstream"], serde_json::json!(["deploy-frequency", "review-gate"]));
+    assert_eq!(focus["upstream"], serde_json::json!(["deploy-frequency", "review-gate", "reviewers"]));
+    assert_eq!(focus["loops"][0]["kind"], "balancing");
+
+    // Arrows point the way the effect travels; the inferred one is dotted.
+    fx.akashic("ok").args(["map", "--mermaid"]).assert().success().stdout(
+        "graph LR\n    \
+           n0[\"Deploy frequency\"]\n    \
+           n1[\"Incidents\"]\n    \
+           n3[\"Review gate\"]\n    \
+           n4[\"Reviewers\"]\n    \
+           n0 -->|causes| n1\n    \
+           n1 -->|causes| n3\n    \
+           n3 -.->|delays| n0\n    \
+           n4 -->|needed by| n3\n",
+    );
+    // Around one page: what leads to it and what follows from it.
+    fx.akashic("ok")
+        .args(["map", "reviewers", "--mermaid"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("n4 -->|needed by| n3"))
+        .stdout(predicate::str::contains("n3 -.->|delays| n0"));
+    fx.akashic("ok").args(["map", "--json", "--mermaid"]).assert().code(2);
+}
+
+#[test]
+fn map_exits_1_without_relations_and_warns_about_lines_it_cannot_use() {
+    let fx = Fixture::new();
+    fx.akashic("ok")
+        .arg("map")
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr(predicate::str::contains("no relations are recorded"));
+    fx.akashic("ok")
+        .args(["map", "--json"])
+        .assert()
+        .code(1)
+        .stdout(predicate::str::contains("\"relations\": []"));
+
+    write_page(&fx, "b", "B", "About b.", "draft", "See [[a]].\n");
+    relations_page(
+        &fx,
+        "a",
+        "A",
+        "draft",
+        &[
+            "reinforces [[b]]: It feeds b [src:s-1].",
+            "improves [[b]]: Not a type [src:s-1].",
+            "causes [[ghost]]: No such page [src:s-1].",
+        ],
+    );
+    fx.akashic("ok")
+        .arg("map")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("1 relation(s) between 2 page(s)\n\nLoops: none\n"))
+        .stderr(predicate::str::contains(
+            "warning: 2 problem(s) with relation lines; run `akashic lint`",
+        ));
 }

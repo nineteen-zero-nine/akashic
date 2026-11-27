@@ -6,8 +6,10 @@ mod ingest;
 mod init;
 mod kb;
 mod lint;
+mod map;
 mod page;
 mod registry;
+mod relation;
 mod search;
 mod source;
 mod sync;
@@ -99,6 +101,22 @@ enum Command {
         /// Print the results as JSON
         #[arg(long)]
         json: bool,
+    },
+    /// Show how pages affect each other, from their `## Relations` lines:
+    /// feedback loops and reach, without calling Claude
+    Map {
+        /// Show what this page affects and what affects it, by slug or
+        /// path. Default: the whole knowledge base
+        page: Option<String>,
+        /// Map archived pages too
+        #[arg(long)]
+        archived: bool,
+        /// Print the map as JSON
+        #[arg(long)]
+        json: bool,
+        /// Print the map as a Mermaid diagram
+        #[arg(long, conflicts_with = "json")]
+        mermaid: bool,
     },
     /// Have Claude answer a question from the wiki, with checked quotes
     Ask {
@@ -213,8 +231,8 @@ fn kb_command(action: KbAction, given: &[String]) -> Result<()> {
 }
 
 /// Exit codes: 0 success; 1 lint found errors, verify flagged a page, search
-/// matched nothing or the wiki does not answer the question; 2 the command
-/// failed.
+/// matched nothing, map found no relations or the wiki does not answer the
+/// question; 2 the command failed.
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match run(cli) {
@@ -346,6 +364,39 @@ fn run(cli: Cli) -> Result<ExitCode> {
             }
             if hits.is_empty() {
                 eprintln!("no pages match `{query}`");
+                return Ok(ExitCode::from(1));
+            }
+        }
+        Command::Map {
+            page,
+            archived,
+            json,
+            mermaid,
+        } => {
+            let kb = one_kb(&cli.kb)?;
+            let map = map::run(&kb, page.as_deref(), &map::Options { archived })?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&map)?);
+            } else if mermaid {
+                print!("{}", map.mermaid);
+            } else {
+                print!("{}", map::render(&map));
+            }
+            if map.lint_problems > 0 {
+                eprintln!(
+                    "warning: {} problem(s) with relation lines; run `akashic lint`",
+                    map.lint_problems
+                );
+            }
+            if map.is_empty() {
+                match &map.report {
+                    map::Report::Overview(_) => eprintln!(
+                        "no relations are recorded; pages declare them under `## Relations`"
+                    ),
+                    map::Report::Focus(focus) => {
+                        eprintln!("no relations involve `{}`", focus.page.slug);
+                    }
+                }
                 return Ok(ExitCode::from(1));
             }
         }

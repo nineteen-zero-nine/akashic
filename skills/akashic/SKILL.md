@@ -1,7 +1,7 @@
 ---
 name: akashic
 description: Look up and record durable knowledge in the user's akashic knowledge bases - decisions and their reasons, rejected approaches, past failures, how things work. Use when a question is about history, rationale or conventions that the code in front of you does not show, when the user mentions their knowledge base or notes, and when the user asks to remember or record something.
-allowed-tools: Bash(akashic kb list:*), Bash(akashic guide:*), Bash(akashic search:*), Bash(akashic ask:*)
+allowed-tools: Bash(akashic kb list:*), Bash(akashic guide:*), Bash(akashic search:*), Bash(akashic ask:*), Bash(akashic map:*)
 ---
 
 # Akashic knowledge bases
@@ -26,10 +26,15 @@ a knowledge base folder. If none fits, say so; do not guess.
 - `akashic ask "<question>" --kb <name>`: one Claude run, a few seconds, a
   few cents. Use it when the answer is spread over several pages, when you do
   not know the terms, or when you cannot read the page files.
+- `akashic map --kb <name>`: free and instant. Prints the feedback loops
+  between pages and the pages that affect the most others, from the relations
+  pages declare. `akashic map <page> --kb <name>` prints what one page affects
+  and what affects it. Use it for questions about consequences, dependencies
+  and side effects.
 - Exit code 1 means a negative result, not a failure: `search` matched
-  nothing, or `ask` found that the knowledge base does not answer the
-  question. Try other words or `ask` before concluding the knowledge is
-  missing. Exit code 2 is a failure; the reason is on stderr.
+  nothing, `map` found no relations, or `ask` found that the knowledge base
+  does not answer the question. Try other words or `ask` before concluding
+  the knowledge is missing. Exit code 2 is a failure; the reason is on stderr.
 
 ## 3. Weigh what you find
 
