@@ -21,6 +21,18 @@ pub fn run(root: &Path, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+/// Run git in `root` and report whether it succeeded, for calls whose failure
+/// is an answer and not an error.
+pub fn succeeds(root: &Path, args: &[&str]) -> Result<bool> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(args)
+        .output()
+        .context("could not run git; is it installed?")?;
+    Ok(out.status.success())
+}
+
 pub fn ensure_repo(root: &Path) -> Result<()> {
     if !root.join(".git").exists() {
         bail!(

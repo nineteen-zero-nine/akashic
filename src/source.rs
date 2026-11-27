@@ -44,10 +44,16 @@ pub fn load_manifest(kb: &Kb) -> Result<Vec<Source>> {
     serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))
 }
 
-fn save_manifest(kb: &Kb, sources: &[Source]) -> Result<()> {
-    let path = kb.path(kb::MANIFEST_FILE);
+/// The manifest as it is written to `sources.json`.
+pub fn render_manifest(sources: &[Source]) -> Result<String> {
     let mut text = serde_json::to_string_pretty(sources)?;
     text.push('\n');
+    Ok(text)
+}
+
+fn save_manifest(kb: &Kb, sources: &[Source]) -> Result<()> {
+    let path = kb.path(kb::MANIFEST_FILE);
+    let text = render_manifest(sources)?;
     std::fs::write(&path, text).with_context(|| format!("writing {}", path.display()))
 }
 

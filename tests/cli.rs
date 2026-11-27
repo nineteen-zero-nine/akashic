@@ -47,7 +47,11 @@ impl Fixture {
             .env("FAKE_LOG", self.dir.path().join("fake.log"))
             .env("FAKE_STATE", self.dir.path().join("fake.state"))
             // Never the developer's own list of knowledge bases.
-            .env("AKASHIC_CONFIG", self.dir.path().join("config.toml"));
+            .env("AKASHIC_CONFIG", self.dir.path().join("config.toml"))
+            // Never GitHub: "repositories" are bare folders in the fixture.
+            .env("AKASHIC_GH_BIN", Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fake-gh.sh"))
+            .env("FAKE_GH_LOG", self.dir.path().join("gh.log"))
+            .env("FAKE_GH_ROOT", self.dir.path().join("github"));
         isolate_git(&mut cmd);
         cmd
     }
@@ -1205,6 +1209,7 @@ fn guide_is_written_by_init_and_printed_anywhere() {
         "--title",
         "--all-kbs",
         "akashic kb list",
+        "akashic sync",
     ] {
         assert!(written.contains(needle), "the guide should mention {needle}");
     }
@@ -1545,4 +1550,292 @@ fn ask_from_elsewhere_prints_full_page_paths() {
             "  {}/wiki/fake-page.md (draft, not verified)",
             real(&fx.kb())
         )));
+}
+
+fn git_in(dir: &Path, args: &[&str]) -> String {
+    let mut cmd = Command::new("git");
+    cmd.arg("-C").arg(dir).args(args);
+    isolate_git(&mut cmd);
+    let out = cmd.output().expect("git runs");
+    assert!(
+        out.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn sync(fx: &Fixture, dir: &Path) -> assert_cmd::assert::Assert {
+    fx.akashic("ok").current_dir(dir).arg("sync").assert()
+}
+
+/// Give the fixture's knowledge base an empty remote, push to it, and clone a
+/// second copy. Returns the second copy's folder.
+fn second_copy(fx: &Fixture) -> PathBuf {
+    let origin = fx.dir.path().join("origin.git");
+    let copy = fx.dir.path().join("copy");
+    git_in(fx.dir.path(), &["init", "-q", "--bare", "origin.git"]);
+    fx.git(&["remote", "add", "origin", origin.to_str().unwrap()]);
+    sync(fx, &fx.kb()).success();
+    git_in(fx.dir.path(), &["clone", "-q", "origin.git", "copy"]);
+    copy
+}
+
+/// Ingest a note into the copy at `dir`; the fake agent writes `wiki/<page>.md`.
+fn ingest_in(fx: &Fixture, dir: &Path, note: &str, page: &str) {
+    let note = fx.note(&format!("{note}.md"), &format!("A note called {note}.\n"));
+    fx.akashic("ok")
+        .current_dir(dir)
+        .env("FAKE_PAGE", page)
+        .arg("ingest")
+        .arg(&note)
+        .assert()
+        .success();
+}
+
+#[test]
+fn sync_needs_a_remote_and_a_clean_tree() {
+    let fx = Fixture::new();
+    sync(&fx, &fx.kb())
+        .code(2)
+        .stderr(predicate::str::contains("no git remote named `origin`"));
+
+    git_in(fx.dir.path(), &["init", "-q", "--bare", "origin.git"]);
+    fx.git(&["remote", "add", "origin", fx.dir.path().join("origin.git").to_str().unwrap()]);
+    std::fs::write(fx.kb().join("stray.txt"), "x").unwrap();
+    sync(&fx, &fx.kb())
+        .code(2)
+        .stderr(predicate::str::contains("uncommitted changes"));
+}
+
+#[test]
+fn sync_pushes_to_an_empty_remote_and_another_copy_pulls() {
+    let fx = Fixture::new();
+    git_in(fx.dir.path(), &["init", "-q", "--bare", "origin.git"]);
+    fx.git(&["remote", "add", "origin", fx.dir.path().join("origin.git").to_str().unwrap()]);
+    sync(&fx, &fx.kb())
+        .success()
+        .stdout("pulled 0 commit(s), pushed 1 commit(s)\n");
+    sync(&fx, &fx.kb()).success().stdout("already in sync with origin\n");
+
+    git_in(fx.dir.path(), &["clone", "-q", "origin.git", "copy"]);
+    let copy = fx.dir.path().join("copy");
+    ingest_in(&fx, &fx.kb(), "first", "first-page");
+    let made = fx.commits().len() - 1;
+    sync(&fx, &fx.kb())
+        .success()
+        .stdout(format!("pulled 0 commit(s), pushed {made} commit(s)\n"));
+
+    sync(&fx, &copy)
+        .success()
+        .stdout(format!("pulled {made} commit(s), pushed 0 commit(s)\n"))
+        .stderr("");
+    assert!(copy.join("wiki/first-page.md").exists());
+    fx.akashic("ok").current_dir(&copy).arg("lint").assert().success();
+    assert_eq!(git_in(&copy, &["status", "--porcelain"]), "");
+}
+
+#[test]
+fn sync_merges_knowledge_added_on_both_copies() {
+    let fx = Fixture::new();
+    let copy = second_copy(&fx);
+    ingest_in(&fx, &fx.kb(), "first", "first-page");
+    ingest_in(&fx, &copy, "second", "second-page");
+    sync(&fx, &fx.kb()).success();
+
+    // index.md, log.md and sources.json changed on both sides; akashic merges them itself.
+    sync(&fx, &copy)
+        .success()
+        .stdout(predicate::str::starts_with("pulled 2 commit(s), pushed "))
+        .stderr("");
+    assert_eq!(git_in(&copy, &["status", "--porcelain"]), "");
+    assert_eq!(git_in(&copy, &["log", "-1", "--format=%s"]).trim(), "sync: merge origin/master");
+    fx.akashic("ok").current_dir(&copy).arg("lint").assert().success();
+
+    let read = |name: &str| std::fs::read_to_string(copy.join(name)).unwrap();
+    let sources: serde_json::Value = serde_json::from_str(&read("sources.json")).unwrap();
+    assert_eq!(sources.as_array().unwrap().len(), 2);
+    let index = read("index.md");
+    assert!(index.contains("first-page") && index.contains("second-page"), "{index}");
+    let log = read("log.md");
+    assert_eq!(log.matches("] ingest | ").count(), 2, "{log}");
+    assert!(log.contains("] sync | merge\n\nMerged 2 commit(s) from origin/master."), "{log}");
+    assert!(!log.contains("<<<<<<<") && !index.contains("<<<<<<<"));
+
+    // The first copy catches up without a merge of its own.
+    sync(&fx, &fx.kb()).success().stdout(predicate::str::ends_with("pushed 0 commit(s)\n"));
+    assert!(fx.kb().join("wiki/second-page.md").exists());
+    fx.akashic("ok").arg("lint").assert().success();
+    assert_eq!(
+        fx.git(&["rev-parse", "HEAD"]),
+        git_in(&copy, &["rev-parse", "HEAD"])
+    );
+}
+
+#[test]
+fn sync_puts_a_page_back_to_draft_when_both_copies_changed_it() {
+    let fx = Fixture::new();
+    write_page(
+        &fx,
+        "topic",
+        "Topic",
+        "A topic.",
+        "draft",
+        "# Topic\n\nOne.\n\nTwo.\n\nThree.\n\nFour.\n",
+    );
+    fx.akashic("ok").arg("index").assert().success();
+    fx.git(&["add", "-A"]);
+    fx.git(&["commit", "-q", "-m", "add topic"]);
+    let copy = second_copy(&fx);
+
+    // One copy validates the page; the other, not knowing, changes what it says.
+    let page = fx.kb().join("wiki/topic.md");
+    let text = std::fs::read_to_string(&page).unwrap();
+    std::fs::write(&page, text.replace("state: draft", "state: validated")).unwrap();
+    fx.akashic("ok").arg("index").assert().success();
+    fx.git(&["commit", "-q", "-am", "validate topic"]);
+
+    let theirs = copy.join("wiki/topic.md");
+    std::fs::write(&theirs, format!("{text}\nFive, never checked.\n")).unwrap();
+    git_in(&copy, &["commit", "-q", "-am", "extend topic"]);
+
+    sync(&fx, &fx.kb()).success();
+    sync(&fx, &copy)
+        .success()
+        .stdout(predicate::str::contains("back to draft, changed on both sides: wiki/topic.md"));
+    let merged = std::fs::read_to_string(&theirs).unwrap();
+    assert!(merged.contains("state: draft") && merged.contains("Five, never checked."), "{merged}");
+    let index = std::fs::read_to_string(copy.join("index.md")).unwrap();
+    assert!(!index.contains("validated"), "{index}");
+    assert_eq!(git_in(&copy, &["status", "--porcelain"]), "");
+}
+
+#[test]
+fn sync_stops_and_changes_nothing_when_a_page_cannot_be_merged() {
+    let fx = Fixture::new();
+    let copy = second_copy(&fx);
+    // Both copies write the same page from different sources.
+    ingest_in(&fx, &fx.kb(), "first", "same-page");
+    ingest_in(&fx, &copy, "second", "same-page");
+    sync(&fx, &fx.kb()).success();
+    let before = git_in(&copy, &["rev-parse", "HEAD"]);
+
+    sync(&fx, &copy)
+        .code(2)
+        .stderr(predicate::str::contains("cannot be merged automatically"))
+        .stderr(predicate::str::contains("wiki/same-page.md"))
+        .stderr(predicate::str::contains("log.md").not());
+    assert_eq!(git_in(&copy, &["rev-parse", "HEAD"]), before);
+    assert_eq!(git_in(&copy, &["status", "--porcelain"]), "");
+    assert!(!copy.join(".git/MERGE_HEAD").exists());
+}
+
+fn configure_github(fx: &Fixture, owner: &str) {
+    std::fs::write(
+        fx.dir.path().join("config.toml"),
+        format!("[github]\nowner = \"{owner}\"\nprefix = \"kb-\"\n"),
+    )
+    .unwrap();
+}
+
+fn gh_log(fx: &Fixture) -> String {
+    std::fs::read_to_string(fx.dir.path().join("gh.log")).unwrap_or_default()
+}
+
+#[test]
+fn init_creates_a_private_github_repository_when_one_is_configured() {
+    let fx = Fixture::new();
+    assert_eq!(gh_log(&fx), "", "no [github] section, no call to gh");
+    configure_github(&fx, "acme");
+    let elsewhere = fx.dir.path();
+
+    fx.akashic("ok")
+        .current_dir(elsewhere)
+        .args(["init", "notes-folder", "--name", "notes"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("created the private GitHub repository acme/kb-notes and pushed"));
+    let root = real(&elsewhere.join("notes-folder"));
+    assert!(
+        gh_log(&fx).contains(&format!(
+            "repo create acme/kb-notes --private --source {root} --remote origin --push"
+        )),
+        "{}",
+        gh_log(&fx)
+    );
+    // The remote has the first commit, and sync has nothing left to do.
+    fx.akashic("ok")
+        .current_dir(elsewhere)
+        .args(["--kb", "notes", "sync"])
+        .assert()
+        .success()
+        .stdout("already in sync with origin\n");
+    // Registering the name kept the [github] section.
+    let config = std::fs::read_to_string(elsewhere.join("config.toml")).unwrap();
+    assert!(config.contains("owner = \"acme\"") && config.contains("prefix = \"kb-\""), "{config}");
+    assert!(config.contains("notes = "), "{config}");
+
+    // Without a name, the folder names the repository.
+    fx.akashic("ok")
+        .current_dir(elsewhere)
+        .args(["init", "plain"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("acme/kb-plain"));
+
+    // --local keeps it off GitHub.
+    fx.akashic("ok")
+        .current_dir(elsewhere)
+        .args(["init", "private", "--local"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("GitHub").not());
+    assert!(!gh_log(&fx).contains("kb-private"));
+    assert_eq!(git_in(&elsewhere.join("private"), &["remote"]), "");
+}
+
+#[test]
+fn init_reports_what_is_left_to_do_when_github_refuses() {
+    let fx = Fixture::new();
+    configure_github(&fx, "acme");
+    let elsewhere = fx.dir.path();
+
+    fx.akashic("ok")
+        .current_dir(elsewhere)
+        .env("FAKE_GH", "fail")
+        .args(["init", "taken"])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains(
+            "the knowledge base was created, but its GitHub repository acme/kb-taken was not: GraphQL: Name already exists",
+        ))
+        .stderr(predicate::str::contains("run: gh repo create acme/kb-taken --private --source "));
+    assert!(elsewhere.join("taken/akashic.toml").exists());
+
+    // What can be known beforehand stops init before it creates anything.
+    fx.akashic("ok")
+        .current_dir(elsewhere)
+        .env("AKASHIC_GH_BIN", elsewhere.join("no-such-gh"))
+        .args(["init", "no-cli"])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("`gh` could not be run"));
+    assert!(!elsewhere.join("no-cli").exists());
+
+    fx.akashic("ok")
+        .current_dir(elsewhere)
+        .args(["init", "bad name"])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("cannot be a GitHub repository name"));
+    assert!(!elsewhere.join("bad name").exists());
+
+    configure_github(&fx, "not an owner");
+    fx.akashic("ok")
+        .current_dir(elsewhere)
+        .args(["init", "bad-owner"])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("must be a GitHub organization or user name"));
+    assert!(!elsewhere.join("bad-owner").exists());
 }

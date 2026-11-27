@@ -1,5 +1,5 @@
-//! Names for knowledge bases, kept in the user's own configuration so that
-//! `--kb work` works from any folder.
+//! The user's own akashic configuration: names for knowledge bases, so that
+//! `--kb work` works from any folder, and where their repositories go.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -13,8 +13,21 @@ use crate::page;
 #[derive(Debug, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Registry {
+    /// Where `akashic init` creates the repository of a new knowledge base.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub github: Option<GitHub>,
     /// Name to folder.
     pub kb: BTreeMap<String, PathBuf>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct GitHub {
+    /// The organization or user that owns the repositories.
+    pub owner: String,
+    /// Put before the knowledge base's name to make the repository name.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub prefix: String,
 }
 
 /// `$AKASHIC_CONFIG`, else `$XDG_CONFIG_HOME/akashic/config.toml`, else

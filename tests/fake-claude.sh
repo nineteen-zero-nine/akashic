@@ -85,7 +85,7 @@ state=draft
 [ "$FAKE_MODE" = "claims-validated" ] && state=validated
 
 write_page() {
-  cat > wiki/fake-page.md <<EOF
+  cat > "wiki/${FAKE_PAGE:-fake-page}.md" <<EOF
 ---
 title: Fake page
 summary: A page written by the fake agent.

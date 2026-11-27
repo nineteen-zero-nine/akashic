@@ -47,6 +47,9 @@ knowledge bases on this machine. Each one covers its own domain.
 - `akashic verify` checks draft pages against their sources; `--fix` also
   corrects the claims it flags.
 - `akashic lint` checks the structure without calling Claude.
+- `akashic sync` pulls from the knowledge base's git remote, merges and
+  pushes. Run it before adding knowledge on a machine that may be behind, and
+  after adding it.
 
 `ingest` and `verify` refuse to run when the folder has uncommitted changes,
 and commit their own work.

@@ -1,6 +1,7 @@
 mod agent;
 mod ask;
 mod git;
+mod github;
 mod ingest;
 mod init;
 mod kb;
@@ -9,6 +10,7 @@ mod page;
 mod registry;
 mod search;
 mod source;
+mod sync;
 mod text;
 mod verify;
 
@@ -43,6 +45,10 @@ enum Command {
         /// Also give it this name, usable with --kb from any folder
         #[arg(long)]
         name: Option<String>,
+        /// Do not create a GitHub repository, even when the akashic
+        /// configuration has a [github] section
+        #[arg(long)]
+        local: bool,
     },
     /// Manage the names that --kb accepts
     Kb {
@@ -103,6 +109,8 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Pull from the knowledge base's git remote, merge, and push
+    Sync,
     /// Print the usage guide for agents; works outside a knowledge base
     Guide {
         /// Write it to GUIDE.md in the knowledge base instead, to bring an
@@ -220,15 +228,37 @@ fn main() -> ExitCode {
 
 fn run(cli: Cli) -> Result<ExitCode> {
     match cli.command {
-        Command::Init { path, name } => {
-            // Find out that the name is taken before creating anything.
+        Command::Init { path, name, local } => {
+            // Find out what cannot work before creating anything.
             if let Some(name) = &name {
                 registry::check_free(name)?;
             }
+            let github = if local { None } else { registry::load()?.github };
+            let repo = match &github {
+                Some(github) => {
+                    let folder = std::path::absolute(&path)?;
+                    let folder = folder.file_name().map(|n| n.to_string_lossy().into_owned());
+                    let repo = github::repo_for(github, name.as_deref().or(folder.as_deref()).unwrap_or(""))?;
+                    github::check_available()?;
+                    Some(repo)
+                }
+                None => None,
+            };
             init::run(&path)?;
+            let root = Kb::at(&path)?.root;
             if let Some(name) = &name {
-                registry::add(name, &Kb::at(&path)?.root)?;
+                registry::add(name, &root)?;
                 println!("named `{name}`; use it from anywhere with --kb {name}");
+            }
+            if let Some(repo) = repo {
+                if let Err(err) = github::create(&root, &repo) {
+                    bail!(
+                        "the knowledge base was created, but its GitHub repository {repo} was not: {err:#}\n\
+                         Once that is fixed, run: {}",
+                        github::create_command(&root, &repo)
+                    );
+                }
+                println!("created the private GitHub repository {repo} and pushed; `akashic sync` keeps it up to date");
             }
         }
         Command::Kb { action } => kb_command(action, &cli.kb)?,
@@ -331,6 +361,24 @@ fn run(cli: Cli) -> Result<ExitCode> {
             if !answer.answered {
                 eprintln!("the knowledge base does not answer this question");
                 return Ok(ExitCode::from(1));
+            }
+        }
+        Command::Sync => {
+            let kb = one_kb(&cli.kb)?;
+            let summary = sync::run(&kb)?;
+            if summary.pulled == 0 && summary.pushed == 0 {
+                println!("already in sync with origin");
+            } else {
+                println!("pulled {} commit(s), pushed {} commit(s)", summary.pulled, summary.pushed);
+            }
+            for page in &summary.demoted {
+                println!("back to draft, changed on both sides: {page}");
+            }
+            if summary.lint_errors > 0 {
+                eprintln!(
+                    "warning: after the pull, lint finds {} error(s); run `akashic lint`",
+                    summary.lint_errors
+                );
             }
         }
         Command::Guide { write: false } => print!("{}", kb::GUIDE),

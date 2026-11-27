@@ -56,4 +56,21 @@ choose the knowledge base whose domain the knowledge belongs to. Write the
 note so that it stands alone: names, dates, numbers and the reason, no "as
 discussed".
 
+When the knowledge base has a git remote, run `akashic sync --kb <name>`
+before an ingest and after it: it pulls, merges and pushes. If it reports that
+it cannot merge, stop and tell the user; do not resolve it yourself.
+
+## 5. Create a knowledge base
+
+Only when the user asks for one. Pick a short name in lowercase letters,
+digits and hyphens, and put the folder next to the existing knowledge bases
+shown by `akashic kb list`; ask the user where if there are none.
+
+    akashic init <folder> --name <name>
+
+This creates the folder, its git repository and the name. When the user's
+akashic configuration has a `[github]` section, it also creates a private
+GitHub repository under the configured owner and pushes to it. Pass `--local`
+to skip that. Report the repository it printed.
+
 `akashic guide` prints the full reference, including `verify` and `lint`.
