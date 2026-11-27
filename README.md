@@ -1,79 +1,115 @@
 <h1 align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg">
-    <img src="assets/logo-light.svg" alt="akashic: nothing learned is lost" width="560">
-  </picture>
+  <img src="assets/akashic-logo.gif" alt="akashic: nothing learned is lost" width="720">
 </h1>
 
-Keeps what coding agents learn. A knowledge base is a folder of pages that an
-agent writes from sources: each claim cites the source it came from, `verify`
-checks it against that source, and the next agent can search the pages and
-knows how far to trust each one.
+A coding agent learns something in a session, and it is gone when the session
+ends. akashic keeps it, in a knowledge base: a folder of pages that an agent
+writes from the sources you give it.
+
+- Every claim cites the source it came from.
+- `akashic verify` checks each claim against that source.
+- The next agent searches the pages, and knows how far to trust each one.
+
+## Install
+
+You need:
+
+- [Rust](https://rustup.rs), to build it
+- `git`: a knowledge base is a git repository
+- [Claude Code](https://claude.com/claude-code), as `claude` on your `PATH`:
+  `ingest`, `verify` and `ask` each start one Claude run
 
 ```
+git clone https://github.com/nineteen-zero-nine/akashic
+cd akashic
 cargo install --path .
 ```
 
-`ingest`, `verify` and `ask` run [Claude Code](https://claude.com/claude-code)
-(`claude` on the `PATH`), one run each. Everything else is instant and calls
-nothing. A knowledge base is a git repository, so `git` is needed too.
+With [just](https://just.systems), `just install` does the same and also
+installs the [agent skill](#let-your-agent-use-it).
 
-## Commands
+## First steps
 
-```
-akashic init [FOLDER] --name NAME   create a knowledge base, and name it
-akashic kb list | add | remove      the names that --kb accepts
-akashic ingest FILE | URL | -       capture a source and fold it into the pages
-akashic verify                      check draft pages against their sources
-akashic search WORDS                find pages by keyword
-akashic ask "QUESTION"              an answer, with the pages it rests on
-akashic map [PAGE]                  what affects what, and the feedback loops
-akashic lint                        check the structure
-akashic index                       regenerate index.md
-akashic sync                        pull from the git remote, merge and push
-akashic guide                       the usage guide for agents
-```
-
-Run a command inside a knowledge base, or from anywhere with `--kb NAME`,
-`--kb FOLDER` or `AKASHIC_KB`. `search` takes `--kb` several times, or
-`--all-kbs`. `search`, `ask`, `map`, `lint` and `verify` take `--json`.
-
-Exit codes: `0` success; `1` a negative result (`search` matched nothing,
-`map` found no relations, `ask` found that the knowledge base does not answer
-the question, `lint` found errors, `verify` flagged a page); `2` the command
-failed, with the reason on stderr.
-
-## A knowledge base
+**1. Create a knowledge base**, and give it a name you can use from any folder:
 
 ```
-akashic.toml    marks the root; the Claude binary, model and spending cap
-GUIDE.md        how an agent uses the knowledge base
-SCHEMA.md       how an agent writes its pages
-raw/            sources, captured once and never changed
-sources.json    the captured sources, with their ids and hashes
-wiki/           the pages, one concept each
-index.md        every page, generated
-log.md          what was done, and when
+akashic init ~/kb/delivery --name delivery
 ```
 
-A page is Markdown with a title, a summary, a state and the sources it cites.
-`[[slug]]` links to another page. `[src:id]` cites a source. A sentence that
-starts with "Inference:" is the writer's reasoning, not a source's statement.
-Claims that contradict each other are kept side by side under `## Conflicts`.
+**2. Add what you know.** Give it a file, a URL, or text. Claude reads the
+source and writes the pages:
+
+```
+akashic ingest postmortem.md --kb delivery
+akashic ingest https://example.com/retro --kb delivery
+echo "We chose Postgres over SQLite: we need concurrent writers." | akashic ingest - --title "database choice" --kb delivery
+```
+
+**3. Check it.** New pages are drafts. `verify` checks each claim against the
+source it cites, and marks the pages that hold as validated:
+
+```
+akashic verify --kb delivery
+```
+
+**4. Read it:**
+
+| You want | Run |
+|---|---|
+| Pages on a topic | `akashic search review gate --kb delivery` |
+| An answer, with the pages it rests on | `akashic ask "why did deploys slow down?" --kb delivery` |
+| What affects what | `akashic map --kb delivery` |
+
+Inside the knowledge base's folder, you can leave `--kb` out.
+
+| Command | Cost |
+|---|---|
+| `search`, `map`, `lint`, `index`, `sync` | none, instant |
+| `ingest`, `verify`, `ask` | one Claude run each: a few seconds, a few cents |
+
+## Let your agent use it
+
+The knowledge base is made for agents. [`skills/akashic`](skills/akashic/SKILL.md)
+teaches Claude Code to pick a knowledge base, look things up, weigh what it
+finds, and offer to record what it learns. Copy it into `~/.claude/skills/`,
+or into a project's `.claude/skills/`:
+
+```
+mkdir -p ~/.claude/skills && cp -R skills/akashic ~/.claude/skills/
+```
+
+Then ask as you would ask a colleague: "check the knowledge base for why we
+dropped the old review gate", or "record this decision".
+
+Any other agent can run `akashic guide`, which prints the usage guide. Each
+knowledge base also carries it as `GUIDE.md`.
+
+## How far to trust a page
 
 | State | Means |
 |---|---|
-| `draft` | not checked yet |
+| `draft` | not checked yet: usable, but say so when you rely on it |
 | `validated` | every claim was checked against the source it cites |
-| `archived` | kept for history, hidden from `search` without `--archived` |
+| `archived` | kept for history; `search` hides it without `--archived` |
 
-Nothing is deleted. `ingest` and `verify` refuse to run when the folder has
-uncommitted changes, and commit their own work.
+In a page:
 
-## Relations and the map
+- `[src:id]` cites a source. Sources are captured once in `raw/` and never
+  changed.
+- A sentence that starts with "Inference:" is the writer's reasoning, not a
+  source's statement.
+- A `## Conflicts` section holds claims that contradict each other, side by
+  side.
 
-A page records how its subject affects another page's subject, one line per
-relation under a `## Relations` heading:
+Nothing is deleted. When `verify` flags a claim that its source does not
+support, the page stays a draft; `akashic verify --fix` has Claude correct it
+and checks it again.
+
+## What affects what
+
+A page can say how its subject affects another page's subject, one line per
+relation under a `## Relations` heading. The agent writes these lines during
+`ingest`:
 
 ```
 ## Relations
@@ -90,8 +126,8 @@ relation under a `## Relations` heading:
 | `balances` | this page's subject limits or counteracts the target |
 | `delays` | this page's subject slows the target down or postpones it |
 
-A relation is a claim: it cites a source, or starts with "Inference:". `lint`
-checks the lines and `verify` checks them against the sources.
+A relation is a claim like any other: it cites a source, or starts with
+"Inference:".
 
 `akashic map` follows the relations. It finds the feedback loops, says whether
 each one reinforces or balances, and ranks the pages by how many others they
@@ -110,9 +146,10 @@ Most influence:
   wiki/review-gate.md — Review gate: affects 2 page(s), 1 directly
 ```
 
-`akashic map PAGE` shows one page: what it affects, what affects it, and the
-loops it is in. `akashic map --mermaid` prints the same graph as a diagram,
-with an inferred relation dashed:
+- `akashic map review-gate` shows one page: what it affects, what affects it,
+  and the loops it is in.
+- `akashic map --mermaid` prints the graph as a diagram, with an inferred
+  relation dashed:
 
 ```mermaid
 graph LR
@@ -126,33 +163,80 @@ graph LR
     n3 -->|needed by| n2
 ```
 
-## Several knowledge bases
+## Several knowledge bases, several machines
 
-One knowledge base for each domain. `akashic init FOLDER --name NAME` names
-one, so that `--kb NAME` works from any folder; the names are kept in
-`~/.config/akashic/config.toml` (`AKASHIC_CONFIG` overrides the path).
+Keep one knowledge base for each domain. `akashic kb list` shows the ones
+named on this machine, and `akashic search <words> --all-kbs` searches them
+all.
 
-With a `[github]` section in that file, `init` also creates a private GitHub
-repository through the `gh` CLI and pushes to it; `--local` skips that.
+To share one, give it a git remote and run `akashic sync` before and after you
+add to it. It pulls, merges and pushes:
+
+- `index.md` is regenerated; `log.md` and `sources.json` keep the entries of
+  both sides.
+- A page changed on both sides goes back to `draft`, since nobody checked the
+  combined text.
+- When git cannot merge a page, `sync` stops and leaves your copy as it was.
+
+`init` can create the remote for you. Add this to
+`~/.config/akashic/config.toml`, and each new knowledge base gets a private
+GitHub repository, created with the [`gh`](https://cli.github.com) CLI and
+pushed:
 
 ```toml
 [github]
-owner = "your-organization"
-prefix = "kb-"
+owner = "your-organization"   # or your user name
+prefix = "kb-"                # optional: delivery becomes kb-delivery
 ```
 
-`akashic sync` pulls, merges and pushes. `index.md` is regenerated, and
-`log.md` and `sources.json` keep the entries of both sides. A page changed on
-both sides goes back to `draft`, since nobody checked the combined text; when
-git cannot merge it, `sync` stops and leaves this copy as it was.
+`akashic init --local` skips it.
 
-## Agent skill
+## Reference
 
-[`skills/akashic`](skills/akashic/SKILL.md) teaches an agent to pick a
-knowledge base, look things up, weigh what it finds and record what it learns.
-To give it to Claude Code, copy the folder into `~/.claude/skills/`, or into a
-project's `.claude/skills/`:
+`akashic <command> --help` describes every option.
 
 ```
-mkdir -p ~/.claude/skills && cp -R skills/akashic ~/.claude/skills/
+akashic init [FOLDER] --name NAME   create a knowledge base, and name it
+akashic kb list | add | remove      the names that --kb accepts
+akashic ingest FILE | URL | -       capture a source and fold it into the pages
+akashic verify [PAGES]              check draft pages against their sources
+akashic search WORDS                find pages by keyword
+akashic ask "QUESTION"              an answer, with the pages it rests on
+akashic map [PAGE]                  what affects what, and the feedback loops
+akashic lint                        check the structure
+akashic index                       regenerate index.md
+akashic sync                        pull from the git remote, merge and push
+akashic guide                       the usage guide for agents
 ```
+
+**Choosing the knowledge base.** `--kb NAME` or `--kb FOLDER` after the
+command, else the `AKASHIC_KB` variable, else the knowledge base the current
+folder is in.
+
+**Scripts.** `search`, `ask`, `map`, `lint` and `verify` take `--json`.
+
+| Exit code | Means |
+|---|---|
+| `0` | success |
+| `1` | a negative result: `search` matched nothing, `map` found no relations, `ask` found that the knowledge base does not answer the question, `lint` found errors, or `verify` flagged a page |
+| `2` | the command failed; the reason is on stderr |
+
+**What is in a knowledge base.** Use the commands; do not edit these files by
+hand.
+
+```
+akashic.toml    marks the root; the Claude binary, the model and a spending cap
+GUIDE.md        how an agent uses the knowledge base
+SCHEMA.md       how an agent writes its pages
+raw/            the sources, captured once and never changed
+sources.json    the captured sources, with their ids and hashes
+wiki/           the pages, one concept each
+index.md        every page, generated
+log.md          what was done, and when
+```
+
+`ingest` and `verify` refuse to run when the folder has uncommitted changes,
+and commit their own work.
+
+**Settings.** The names and the `[github]` section live in
+`~/.config/akashic/config.toml`; `AKASHIC_CONFIG` names another file.
