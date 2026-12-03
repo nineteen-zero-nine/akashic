@@ -3,6 +3,8 @@ use serde::Serialize;
 
 use crate::kb::Kb;
 use crate::page::{self, State};
+use crate::source;
+use crate::tag::{self, Tags};
 
 /// Words too common to tell pages apart. They are ignored unless the query
 /// has nothing else.
@@ -23,6 +25,8 @@ pub struct Options {
     pub limit: usize,
     /// Whether to search archived pages too.
     pub archived: bool,
+    /// Only pages that carry every one of these tags.
+    pub tags: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -48,6 +52,8 @@ pub struct Hit {
     /// `None` when the front matter is unusable.
     pub state: Option<State>,
     pub summary: String,
+    /// The tags of the sources the page lists.
+    pub tags: Vec<String>,
     /// How many of the query's words this page matches.
     pub terms_matched: usize,
     pub score: u32,
@@ -93,12 +99,18 @@ fn collect(
     options: &Options,
     hits: &mut Vec<Hit>,
 ) -> Result<()> {
+    let sources = source::load_manifest(kb)?;
+    let tags = Tags::new(&sources);
     for page in page::load_wiki(kb)?.pages {
         let (title, summary, state) = match &page.meta {
             Ok(meta) => (meta.title.clone(), meta.summary.clone(), Some(meta.state)),
             Err(_) => (page.slug.clone(), String::new(), None),
         };
         if state == Some(State::Archived) && !options.archived {
+            continue;
+        }
+        let page_tags = tags.of(&page);
+        if !tag::matches(&page_tags, &options.tags) {
             continue;
         }
         let text = std::fs::read_to_string(kb.path(&page.rel))
@@ -165,6 +177,7 @@ fn collect(
             title,
             state,
             summary,
+            tags: page_tags,
             terms_matched,
             score,
             matches: matching
@@ -192,6 +205,9 @@ pub fn render(hits: &[Hit], labelled: bool) -> String {
         out.push_str(&format!("{} — {} ({state})\n", hit.shown, hit.title));
         if !hit.summary.is_empty() {
             out.push_str(&format!("  {}\n", hit.summary));
+        }
+        if !hit.tags.is_empty() {
+            out.push_str(&format!("  tags: {}\n", hit.tags.join(", ")));
         }
         for m in &hit.matches {
             out.push_str(&format!("  {}: {}\n", m.line, m.text));

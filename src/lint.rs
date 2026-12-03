@@ -6,6 +6,7 @@ use serde::Serialize;
 use crate::kb::{self, Kb};
 use crate::page::{self, Page};
 use crate::source::{self, Source};
+use crate::tag;
 
 #[derive(Debug, Serialize)]
 pub struct Issue {
@@ -93,6 +94,16 @@ fn check_sources(kb: &Kb, sources: &[Source], report: &mut Report) -> Result<()>
             report.error(
                 kb::MANIFEST_FILE,
                 format!("source id `{}` is listed twice", source.id),
+            );
+        }
+        for bad in source.tags.iter().filter(|t| !tag::is_tag(t)) {
+            report.error(
+                kb::MANIFEST_FILE,
+                format!(
+                    "source `{}` has an invalid tag `{bad}`: a tag uses {}",
+                    source.id,
+                    tag::RULE
+                ),
             );
         }
         known_files.insert(source.file.clone());

@@ -218,16 +218,19 @@ fn merge_logs(ours: &str, theirs: &str) -> String {
     out
 }
 
-/// Every source of both manifests, once, oldest first.
+/// Every source of both manifests, once, oldest first, with the tags it has
+/// on either side.
 fn merge_manifests(ours: &str, theirs: &str) -> Result<String> {
     let parse = |text: &str| -> Result<Vec<Source>> {
         serde_json::from_str(text).context("the manifest of one side is not valid")
     };
     let mut sources = parse(ours)?;
     for theirs in parse(theirs)? {
-        match sources.iter().find(|s| s.id == theirs.id) {
+        match sources.iter_mut().find(|s| s.id == theirs.id) {
             None => sources.push(theirs),
-            Some(mine) if mine.sha256 == theirs.sha256 => {}
+            Some(mine) if mine.sha256 == theirs.sha256 => {
+                mine.add_tags(&theirs.tags);
+            }
             Some(_) => bail!("source `{}` has different content on each side", theirs.id),
         }
     }
@@ -268,5 +271,18 @@ mod tests {
 
         let changed = format!("[{}]", entry("base", "9", "2026-01-01"));
         assert!(merge_manifests(&ours, &changed).is_err());
+    }
+
+    #[test]
+    fn manifests_keep_the_tags_a_source_has_on_either_side() {
+        let entry = |tags: &str| {
+            format!(
+                r#"[{{"id":"a","origin":"stdin","kind":"text","file":"raw/a.md","sha256":"1","added":"2026-01-01","tags":[{tags}]}}]"#
+            )
+        };
+        let merged =
+            merge_manifests(&entry(r#""urgent""#), &entry(r#""project:x","urgent""#)).unwrap();
+        let merged: Vec<Source> = serde_json::from_str(&merged).unwrap();
+        assert_eq!(merged[0].tags, ["project:x", "urgent"]);
     }
 }

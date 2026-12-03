@@ -13,6 +13,7 @@ mod relation;
 mod search;
 mod source;
 mod sync;
+mod tag;
 mod text;
 mod verify;
 
@@ -64,6 +65,24 @@ enum Command {
         /// Name for the source, used to build its id
         #[arg(long)]
         title: Option<String>,
+        /// Tag the source, such as `project:water-drop`; the pages that use
+        /// it carry its tags. Repeat for several
+        #[arg(long = "tag", value_name = "TAG", value_parser = tag::parse)]
+        tags: Vec<String>,
+    },
+    /// Add tags to captured sources, or take them off. A page carries the
+    /// tags of its sources
+    Tag {
+        /// Source ids, as listed in sources.json and in page front matter
+        #[arg(required = true, value_name = "SOURCE_ID")]
+        sources: Vec<String>,
+        /// Lowercase letters, digits and hyphens, optionally after one `key:`,
+        /// such as `project:water-drop`. Repeat for several
+        #[arg(long = "tag", value_name = "TAG", required = true, value_parser = tag::parse)]
+        tags: Vec<String>,
+        /// Take the tags off instead
+        #[arg(long)]
+        remove: bool,
     },
     /// Check the knowledge base without calling Claude
     Lint {
@@ -98,6 +117,10 @@ enum Command {
         /// Search every named knowledge base
         #[arg(long)]
         all_kbs: bool,
+        /// Only pages that carry this tag, from their sources. Repeat to
+        /// require several
+        #[arg(long = "tag", value_name = "TAG", value_parser = tag::parse)]
+        tags: Vec<String>,
         /// Print the results as JSON
         #[arg(long)]
         json: bool,
@@ -111,6 +134,10 @@ enum Command {
         /// Map archived pages too
         #[arg(long)]
         archived: bool,
+        /// Only pages that carry this tag, from their sources. Repeat to
+        /// require several
+        #[arg(long = "tag", value_name = "TAG", value_parser = tag::parse)]
+        tags: Vec<String>,
         /// Print the map as JSON
         #[arg(long)]
         json: bool,
@@ -123,6 +150,10 @@ enum Command {
         /// The question
         #[arg(required = true)]
         question: Vec<String>,
+        /// Answer only from pages that carry this tag, from their sources.
+        /// Repeat to require several
+        #[arg(long = "tag", value_name = "TAG", value_parser = tag::parse)]
+        tags: Vec<String>,
         /// Print the answer as JSON
         #[arg(long)]
         json: bool,
@@ -280,9 +311,35 @@ fn run(cli: Cli) -> Result<ExitCode> {
             }
         }
         Command::Kb { action } => kb_command(action, &cli.kb)?,
-        Command::Ingest { source, title } => {
+        Command::Ingest {
+            source,
+            title,
+            tags,
+        } => {
             let kb = one_kb(&cli.kb)?;
-            ingest::run(&kb, &source, title.as_deref())?;
+            ingest::run(&kb, &source, title.as_deref(), &tags)?;
+        }
+        Command::Tag {
+            sources,
+            tags,
+            remove,
+        } => {
+            let kb = one_kb(&cli.kb)?;
+            let changed = tag::run(&kb, &sources, &tags, remove)?;
+            if changed.is_empty() {
+                if remove {
+                    println!("none of these sources carries those tags; nothing to do");
+                } else {
+                    println!("these sources already carry those tags; nothing to do");
+                }
+            }
+            for source in &changed {
+                if source.tags.is_empty() {
+                    println!("{} now carries no tags", source.id);
+                } else {
+                    println!("{} now carries {}", source.id, source.tags.join(", "));
+                }
+            }
         }
         Command::Lint { json } => {
             let kb = one_kb(&cli.kb)?;
@@ -352,29 +409,44 @@ fn run(cli: Cli) -> Result<ExitCode> {
             limit,
             archived,
             all_kbs,
+            tags,
             json,
         } => {
             let kbs = search_kbs(&cli.kb, all_kbs)?;
             let query = query.join(" ");
-            let hits = search::run(&kbs, &query, &search::Options { limit, archived })?;
+            let options = search::Options {
+                limit,
+                archived,
+                tags,
+            };
+            let hits = search::run(&kbs, &query, &options)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&hits)?);
             } else {
                 print!("{}", search::render(&hits, all_kbs || kbs.len() > 1));
             }
             if hits.is_empty() {
-                eprintln!("no pages match `{query}`");
+                if options.tags.is_empty() {
+                    eprintln!("no pages match `{query}`");
+                } else {
+                    eprintln!(
+                        "no pages that carry the {} match `{query}`",
+                        tag::describe(&options.tags)
+                    );
+                }
                 return Ok(ExitCode::from(1));
             }
         }
         Command::Map {
             page,
             archived,
+            tags,
             json,
             mermaid,
         } => {
             let kb = one_kb(&cli.kb)?;
-            let map = map::run(&kb, page.as_deref(), &map::Options { archived })?;
+            let options = map::Options { archived, tags };
+            let map = map::run(&kb, page.as_deref(), &options)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&map)?);
             } else if mermaid {
@@ -390,6 +462,10 @@ fn run(cli: Cli) -> Result<ExitCode> {
             }
             if map.is_empty() {
                 match &map.report {
+                    map::Report::Overview(_) if !options.tags.is_empty() => eprintln!(
+                        "no relations join pages that carry the {}",
+                        tag::describe(&options.tags)
+                    ),
                     map::Report::Overview(_) => eprintln!(
                         "no relations are recorded; pages declare them under `## Relations`"
                     ),
@@ -400,9 +476,13 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 return Ok(ExitCode::from(1));
             }
         }
-        Command::Ask { question, json } => {
+        Command::Ask {
+            question,
+            tags,
+            json,
+        } => {
             let kb = one_kb(&cli.kb)?;
-            let answer = ask::run(&kb, &question.join(" "))?;
+            let answer = ask::run(&kb, &question.join(" "), &tags)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&answer)?);
             } else {

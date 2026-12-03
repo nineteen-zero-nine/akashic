@@ -31,6 +31,11 @@ a knowledge base folder. If none fits, say so; do not guess.
   pages declare. `akashic map <page> --kb <name>` prints what one page affects
   and what affects it. Use it for questions about consequences, dependencies
   and side effects.
+- `--tag <tag>` on `search`, `ask` and `map` keeps to the pages that carry the
+  tag, such as `project:water-drop`; a page carries the tags of its sources.
+  Repeated, a page must carry every one. `search` prints each page's tags. Use
+  it when a knowledge base holds several projects and the question is about
+  one.
 - Exit code 1 means a negative result, not a failure: `search` matched
   nothing, `map` found no relations, or `ask` found that the knowledge base
   does not answer the question. Try other words or `ask` before concluding
@@ -60,6 +65,11 @@ one Claude run, writes pages and commits them in the knowledge base, so
 choose the knowledge base whose domain the knowledge belongs to. Write the
 note so that it stands alone: names, dates, numbers and the reason, no "as
 discussed".
+
+Add `--tag <tag>` to an ingest to tag the source, such as `--tag
+project:<name>`, when the knowledge base holds several projects; reuse the
+tags `search` shows. `akashic tag <source-id>... --tag <tag>` tags sources
+captured before, and `--remove` takes tags off.
 
 When the knowledge base has a git remote, run `akashic sync --kb <name>`
 before an ingest and after it: it pulls, merges and pushes. If it reports that

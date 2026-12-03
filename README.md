@@ -163,6 +163,26 @@ graph LR
     n3 -->|needed by| n2
 ```
 
+## Tags
+
+A source can carry tags, and a page carries the tags of the sources it rests
+on. One knowledge base can then hold the work of several projects and still
+answer for one of them:
+
+```sh
+akashic ingest notes.md --tag project:water-drop --tag dossier:m3-source --kb shared
+akashic search pump --tag project:water-drop --kb shared
+akashic ask "why did we drop the pump?" --tag project:water-drop --kb shared
+```
+
+- A tag is lowercase letters, digits and hyphens, optionally after one `key:`.
+- `--tag` keeps `search`, `ask` and `map` to the pages that carry it. Repeated,
+  a page must carry every one. `ask` answers from those pages only.
+- `search` prints each page's tags.
+- `akashic tag SOURCE_ID... --tag TAG` tags sources captured before, and
+  `--remove` takes tags off. Ingesting a source captured before also adds its
+  new tags.
+
 ## Several knowledge bases, several machines
 
 Keep one knowledge base for each domain. `akashic kb list` shows the ones
@@ -173,7 +193,7 @@ To share one, give it a git remote and run `akashic sync` before and after you
 add to it. It pulls, merges and pushes:
 
 - `index.md` is regenerated; `log.md` and `sources.json` keep the entries of
-  both sides.
+  both sides, and a source keeps the tags it has on either side.
 - A page changed on both sides goes back to `draft`, since nobody checked the
   combined text.
 - When git cannot merge a page, `sync` stops and leaves your copy as it was.
@@ -199,6 +219,7 @@ prefix = "kb-"                # optional: delivery becomes kb-delivery
 akashic init [FOLDER] --name NAME   create a knowledge base, and name it
 akashic kb list | add | remove      the names that --kb accepts
 akashic ingest FILE | URL | -       capture a source and fold it into the pages
+akashic tag SOURCE_ID... --tag TAG  tag captured sources, or with --remove untag them
 akashic verify [PAGES]              check draft pages against their sources
 akashic search WORDS                find pages by keyword
 akashic ask "QUESTION"              an answer, with the pages it rests on
@@ -229,14 +250,14 @@ akashic.toml    marks the root; the Claude binary, the model and a spending cap
 GUIDE.md        how an agent uses the knowledge base
 SCHEMA.md       how an agent writes its pages
 raw/            the sources, captured once and never changed
-sources.json    the captured sources, with their ids and hashes
+sources.json    the captured sources, with their ids, hashes and tags
 wiki/           the pages, one concept each
 index.md        every page, generated
 log.md          what was done, and when
 ```
 
-`ingest` and `verify` refuse to run when the folder has uncommitted changes,
-and commit their own work.
+`ingest`, `verify` and `tag` refuse to run when the folder has uncommitted
+changes, and commit their own work.
 
 **Settings.** The names and the `[github]` section live in
 `~/.config/akashic/config.toml`; `AKASHIC_CONFIG` names another file.

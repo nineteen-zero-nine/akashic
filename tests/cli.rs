@@ -1219,10 +1219,12 @@ fn guide_is_written_by_init_and_printed_anywhere() {
         "akashic kb list",
         "akashic sync",
         "akashic map",
+        "--tag",
+        "akashic tag",
     ] {
         assert!(written.contains(needle), "the guide should mention {needle}");
     }
-    assert!(written.lines().count() <= 65, "the guide should stay short");
+    assert!(written.lines().count() <= 75, "the guide should stay short");
     assert_eq!(fx.fake_log(), "");
 }
 
@@ -2162,4 +2164,534 @@ fn map_exits_1_without_relations_and_warns_about_lines_it_cannot_use() {
         .stderr(predicate::str::contains(
             "warning: 2 problem(s) with relation lines; run `akashic lint`",
         ));
+}
+
+/// The entries of `sources.json`.
+fn manifest(fx: &Fixture) -> Vec<serde_json::Value> {
+    serde_json::from_str(&std::fs::read_to_string(fx.kb().join("sources.json")).unwrap()).unwrap()
+}
+
+/// Ingest a note, with `args` after it, having the fake agent write
+/// `wiki/<page>.md`. Returns the id of the note's source.
+fn ingest_as(fx: &Fixture, page: &str, content: &str, args: &[&str]) -> String {
+    let note = fx.note(&format!("{page}.md"), content);
+    fx.akashic("ok")
+        .env("FAKE_PAGE", page)
+        .arg("ingest")
+        .arg(&note)
+        .args(args)
+        .assert()
+        .success();
+    manifest(fx).last().unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+fn stdout_of(assert: assert_cmd::assert::Assert) -> String {
+    String::from_utf8(assert.get_output().stdout.clone()).unwrap()
+}
+
+#[test]
+fn ingest_tags_the_source_and_search_keeps_the_pages_that_carry_every_tag() {
+    let fx = Fixture::new();
+    let kb = fx.kb();
+    let note = fx.note("m3.md", "The M3 source drops water.\n");
+    // The form olympe uses, from outside the knowledge base.
+    fx.akashic("ok")
+        .current_dir(fx.dir.path())
+        .env("FAKE_PAGE", "drop-page")
+        .arg("ingest")
+        .arg(&note)
+        .args([
+            "--title",
+            "M3 notes",
+            "--tag",
+            "project:water-drop",
+            "--tag",
+            "dossier:m3-source",
+            "--kb",
+        ])
+        .arg(&kb)
+        .assert()
+        .success();
+    ingest_as(
+        &fx,
+        "other-page",
+        "Another project.\n",
+        &["--tag", "project:other"],
+    );
+    ingest_as(&fx, "plain-page", "No tags here.\n", &[]);
+
+    let sources = manifest(&fx);
+    assert!(sources[0]["id"].as_str().unwrap().starts_with("m3-notes-"));
+    assert_eq!(
+        sources[0]["tags"],
+        serde_json::json!(["dossier:m3-source", "project:water-drop"])
+    );
+    assert_eq!(sources[1]["tags"], serde_json::json!(["project:other"]));
+    assert!(
+        sources[2].get("tags").is_none(),
+        "an untagged source has no tags field"
+    );
+    // Pages never hold tags themselves.
+    let page = std::fs::read_to_string(kb.join("wiki/drop-page.md")).unwrap();
+    assert!(!page.contains("water-drop"), "{page}");
+    fx.akashic("ok").arg("lint").assert().success();
+
+    // Without --tag, every page, each with the tags of its sources.
+    let out = stdout_of(fx.akashic("ok").args(["search", "fact"]).assert().success());
+    assert!(
+        out.contains("wiki/drop-page.md — Fake page (draft)\n  A page written by the fake agent.\n  tags: dossier:m3-source, project:water-drop\n"),
+        "{out}"
+    );
+    assert!(out.contains("  tags: project:other\n"), "{out}");
+    assert!(out.contains("wiki/plain-page.md"), "{out}");
+    assert_eq!(out.matches("tags:").count(), 2, "{out}");
+
+    // The form olympe uses: one tag, from elsewhere.
+    let out = stdout_of(
+        fx.akashic("ok")
+            .current_dir(fx.dir.path())
+            .args(["search", "fact", "--tag", "project:water-drop", "--kb"])
+            .arg(&kb)
+            .arg("--json")
+            .assert()
+            .success(),
+    );
+    let hits: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(hits.as_array().unwrap().len(), 1, "{out}");
+    assert_eq!(hits[0]["slug"], "drop-page");
+    assert_eq!(
+        hits[0]["tags"],
+        serde_json::json!(["dossier:m3-source", "project:water-drop"])
+    );
+
+    // Several tags: a page must carry every one.
+    fx.akashic("ok")
+        .args([
+            "search",
+            "fact",
+            "--tag",
+            "project:water-drop",
+            "--tag",
+            "dossier:m3-source",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("wiki/drop-page.md"))
+        .stdout(predicate::str::contains("other-page").not());
+    fx.akashic("ok")
+        .args([
+            "search",
+            "fact",
+            "--tag",
+            "project:water-drop",
+            "--tag",
+            "project:other",
+        ])
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr(predicate::str::contains(
+            "no pages that carry the tags `project:water-drop`, `project:other` match `fact`",
+        ));
+
+    // An untagged page has an empty list.
+    let out = stdout_of(
+        fx.akashic("ok")
+            .args(["search", "fact", "--json"])
+            .assert()
+            .success(),
+    );
+    let hits: serde_json::Value = serde_json::from_str(&out).unwrap();
+    let plain = hits
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|hit| hit["slug"] == "plain-page")
+        .unwrap();
+    assert_eq!(plain["tags"], serde_json::json!([]));
+
+    // A malformed tag is refused before anything runs.
+    for bad in ["Project:x", "project:", "a:b:c", "water drop", "snake_case"] {
+        fx.akashic("ok")
+            .args(["search", "fact", "--tag", bad])
+            .assert()
+            .code(2)
+            .stderr(predicate::str::contains(
+                "a tag uses lowercase letters, digits and hyphens",
+            ));
+    }
+    let note = fx.note("late.md", "Late.\n");
+    fx.akashic("ok")
+        .arg("ingest")
+        .arg(&note)
+        .args(["--tag", "Project:X"])
+        .assert()
+        .code(2);
+    assert_eq!(manifest(&fx).len(), 3);
+    assert_eq!(claude_calls(&fx, "Ingest source"), 3);
+}
+
+#[test]
+fn ingesting_captured_content_again_adds_its_new_tags() {
+    let fx = Fixture::new();
+    let id = ingest_as(&fx, "fake-page", "same content", &["--tag", "project:one"]);
+    let copy = fx.note("copy.md", "same content");
+
+    fx.akashic("ok")
+        .arg("ingest")
+        .arg(&copy)
+        .args(["--tag", "project:two", "--tag", "project:one"])
+        .assert()
+        .success()
+        .stdout(format!("already ingested as {id}; tagged it project:two\n"));
+    assert_eq!(
+        manifest(&fx)[0]["tags"],
+        serde_json::json!(["project:one", "project:two"])
+    );
+    assert_eq!(
+        fx.commits().last().unwrap(),
+        &format!("tag: add project:two to {id}")
+    );
+    let log = std::fs::read_to_string(fx.kb().join("log.md")).unwrap();
+    assert!(
+        log.contains(&format!("tag | {id}\n\nAdded: project:two\n")),
+        "{log}"
+    );
+    fx.assert_clean();
+
+    // No new tag: nothing to do.
+    let commits = fx.commits().len();
+    fx.akashic("ok")
+        .arg("ingest")
+        .arg(&copy)
+        .args(["--tag", "project:one"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("nothing to do"));
+    assert_eq!(fx.commits().len(), commits);
+    assert_eq!(claude_calls(&fx, "Ingest source"), 1);
+}
+
+#[test]
+fn a_retried_ingest_commits_new_tags_before_claude_runs() {
+    let fx = Fixture::new();
+    let note = fx.note("note.md", "content");
+    fx.akashic("outside")
+        .arg("ingest")
+        .arg(&note)
+        .assert()
+        .code(2);
+
+    fx.akashic("ok")
+        .arg("ingest")
+        .arg(&note)
+        .args(["--tag", "urgent"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("never ingested; retrying"));
+    let id = manifest(&fx)[0]["id"].as_str().unwrap().to_string();
+    assert_eq!(manifest(&fx)[0]["tags"], serde_json::json!(["urgent"]));
+    assert_eq!(
+        fx.commits()[1..],
+        [
+            format!("source: add {id}"),
+            format!("tag: add urgent to {id}"),
+            format!("ingest: {id}"),
+        ]
+    );
+    fx.assert_clean();
+}
+
+#[test]
+fn tag_adds_and_removes_tags_on_captured_sources_and_commits() {
+    let fx = Fixture::new();
+    let a = ingest_as(&fx, "page-a", "Note a.\n", &[]);
+    let b = ingest_as(&fx, "page-b", "Note b.\n", &[]);
+
+    fx.akashic("ok")
+        .args(["tag", &a, &b, "--tag", "project:x", "--tag", "urgent"])
+        .assert()
+        .success()
+        .stdout(format!(
+            "{a} now carries project:x, urgent\n{b} now carries project:x, urgent\n"
+        ));
+    assert_eq!(
+        manifest(&fx)[1]["tags"],
+        serde_json::json!(["project:x", "urgent"])
+    );
+    assert_eq!(
+        fx.commits().last().unwrap(),
+        &format!("tag: add project:x, urgent to {a}, {b}")
+    );
+    let log = std::fs::read_to_string(fx.kb().join("log.md")).unwrap();
+    assert!(
+        log.contains(&format!("tag | {a}, {b}\n\nAdded: project:x, urgent\n")),
+        "{log}"
+    );
+    fx.assert_clean();
+    fx.akashic("ok").arg("lint").assert().success();
+    fx.akashic("ok")
+        .args(["search", "fact", "--tag", "urgent"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("wiki/page-a.md"))
+        .stdout(predicate::str::contains("wiki/page-b.md"));
+
+    // Tags a source already carries: nothing to do, nothing committed.
+    let commits = fx.commits().len();
+    fx.akashic("ok")
+        .args(["tag", &a, "--tag", "urgent"])
+        .assert()
+        .success()
+        .stdout("these sources already carry those tags; nothing to do\n");
+    assert_eq!(fx.commits().len(), commits);
+
+    // A source left without tags loses the field.
+    fx.akashic("ok")
+        .args([
+            "tag",
+            &a,
+            "--tag",
+            "project:x",
+            "--tag",
+            "urgent",
+            "--remove",
+        ])
+        .assert()
+        .success()
+        .stdout(format!("{a} now carries no tags\n"));
+    assert!(manifest(&fx)[0].get("tags").is_none());
+    assert_eq!(
+        manifest(&fx)[1]["tags"],
+        serde_json::json!(["project:x", "urgent"])
+    );
+    assert_eq!(
+        fx.commits().last().unwrap(),
+        &format!("tag: remove project:x, urgent from {a}")
+    );
+    fx.akashic("ok")
+        .args(["search", "fact", "--tag", "urgent"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("wiki/page-b.md"))
+        .stdout(predicate::str::contains("page-a").not());
+    fx.akashic("ok")
+        .args(["tag", &a, "--tag", "urgent", "--remove"])
+        .assert()
+        .success()
+        .stdout("none of these sources carries those tags; nothing to do\n");
+
+    // An unknown id, a malformed tag or a missing argument changes nothing.
+    let commits = fx.commits().len();
+    fx.akashic("ok")
+        .args(["tag", &a, "no-such-source", "--tag", "urgent"])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains(
+            "no source `no-such-source` in sources.json",
+        ));
+    fx.akashic("ok")
+        .args(["tag", &a, "--tag", "Urgent"])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("a tag uses lowercase letters"));
+    fx.akashic("ok").args(["tag", &a]).assert().code(2);
+    fx.akashic("ok")
+        .args(["tag", "--tag", "urgent"])
+        .assert()
+        .code(2);
+    assert!(manifest(&fx)[0].get("tags").is_none());
+    assert_eq!(fx.commits().len(), commits);
+    fx.assert_clean();
+
+    // Like ingest and verify, it commits its own work only.
+    std::fs::write(fx.kb().join("wiki/wip.md"), "draft").unwrap();
+    fx.akashic("ok")
+        .args(["tag", &a, "--tag", "urgent"])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("uncommitted changes"));
+    assert!(manifest(&fx)[0].get("tags").is_none());
+    assert_eq!(claude_calls(&fx, "Ingest source"), 2);
+}
+
+#[test]
+fn ask_with_a_tag_answers_only_from_pages_that_carry_it() {
+    let fx = Fixture::new();
+    ingest_as(
+        &fx,
+        "fake-page",
+        "We chose Postgres.\n",
+        &["--tag", "project:a"],
+    );
+    ingest_as(
+        &fx,
+        "other-page",
+        "We chose Redis.\n",
+        &["--tag", "project:b"],
+    );
+
+    // The form olympe uses, from elsewhere.
+    fx.akashic("ok")
+        .current_dir(fx.dir.path())
+        .env("FAKE_QUOTE", PAGE_QUOTE)
+        .args(["ask", "What did we choose?", "--tag", "project:a", "--kb"])
+        .arg(fx.kb())
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("A fact, see [[fake-page]]."));
+    // The agent is told which pages it may use.
+    let log = fx.fake_log();
+    assert!(
+        log.contains("Use only the pages that carry the tag `project:a`, listed below."),
+        "{log}"
+    );
+    assert!(log.contains("- `wiki/fake-page.md`"), "{log}");
+    assert!(!log.contains("- `wiki/other-page.md`"), "{log}");
+
+    // Evidence from a page outside the filter is rejected, even after a correction.
+    fx.akashic("ok")
+        .env("FAKE_QUOTE", PAGE_QUOTE)
+        .args(["ask", "What did we choose?", "--tag", "project:b"])
+        .assert()
+        .code(2)
+        .stdout("")
+        .stderr(predicate::str::contains("could not be tied to the wiki"))
+        .stderr(predicate::str::contains(
+            "`evidence` names page `wiki/fake-page.md`, which does not carry the tag `project:b`",
+        ))
+        .stderr(predicate::str::contains(
+            "the answer names [[fake-page]], which does not carry the tag `project:b`",
+        ));
+    assert_eq!(claude_calls(&fx, "akashic could not check"), 1);
+
+    // No page carries the tags: the knowledge base does not answer, and
+    // Claude is not called.
+    let asked = claude_calls(&fx, "Answer");
+    fx.akashic("ok")
+        .args(["ask", "What did we choose?", "--tag", "project:none"])
+        .assert()
+        .code(1)
+        .stdout("No page carries the tag `project:none`.\n")
+        .stderr(predicate::str::contains("does not answer this question"));
+    fx.akashic("ok")
+        .args([
+            "ask",
+            "--json",
+            "What did we choose?",
+            "--tag",
+            "project:a",
+            "--tag",
+            "project:b",
+        ])
+        .assert()
+        .code(1)
+        .stdout(predicate::str::contains(
+            r#""answer": "No page carries the tags `project:a`, `project:b`.""#,
+        ));
+    assert_eq!(claude_calls(&fx, "Answer"), asked);
+
+    // Without --tag, every page is in scope, and the prompt is as before.
+    let scoped = fx.fake_log().matches("Use only the pages").count();
+    fx.akashic("ok")
+        .env("FAKE_QUOTE", PAGE_QUOTE)
+        .args(["ask", "What did we choose?"])
+        .assert()
+        .success();
+    assert_eq!(fx.fake_log().matches("Use only the pages").count(), scoped);
+    fx.assert_clean();
+}
+
+/// Have `slug` list the sources `ids` in its front matter.
+fn list_sources(fx: &Fixture, slug: &str, ids: &str) {
+    let path = fx.kb().join(format!("wiki/{slug}.md"));
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(
+        &path,
+        text.replacen("sources: []", &format!("sources: [{ids}]"), 1),
+    )
+    .unwrap();
+}
+
+#[test]
+fn map_with_a_tag_keeps_only_the_pages_that_carry_it() {
+    let fx = Fixture::new();
+    deploy_pages(&fx);
+    std::fs::write(
+        fx.kb().join("sources.json"),
+        r#"[
+  {"id": "s-1", "origin": "stdin", "kind": "text", "file": "raw/s-1.md", "sha256": "0", "added": "2026-01-01T00:00:00Z", "tags": ["team:deploy"]},
+  {"id": "s-2", "origin": "stdin", "kind": "text", "file": "raw/s-2.md", "sha256": "0", "added": "2026-01-01T00:00:00Z", "tags": ["team:people"]}
+]
+"#,
+    )
+    .unwrap();
+    list_sources(&fx, "deploy-frequency", "s-1");
+    list_sources(&fx, "incidents", "s-1");
+    list_sources(&fx, "review-gate", "s-1, s-2");
+    list_sources(&fx, "reviewers", "s-2");
+
+    // The relation to `reviewers` leads out of the filter, and is left out quietly.
+    let out = stdout_of(
+        fx.akashic("ok")
+            .args(["map", "--tag", "team:deploy"])
+            .assert()
+            .success()
+            .stderr(""),
+    );
+    assert!(
+        out.starts_with("3 relation(s) between 3 page(s)\n"),
+        "{out}"
+    );
+    assert!(out.contains(DEPLOY_LOOP), "{out}");
+    assert!(!out.contains("reviewers"), "{out}");
+
+    fx.akashic("ok")
+        .args(["map", "--tag", "team:people"])
+        .assert()
+        .success()
+        .stdout(predicate::str::starts_with(
+            "1 relation(s) between 2 page(s)\n\nLoops: none\n",
+        ));
+    fx.akashic("ok")
+        .args(["map", "review-gate", "--tag", "team:people"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("review-gate depends-on reviewers"))
+        .stdout(predicate::str::contains("deploy-frequency").not());
+    fx.akashic("ok")
+        .args(["map", "deploy-frequency", "--tag", "team:people"])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains(
+            "`deploy-frequency` does not carry the tag `team:people`",
+        ));
+    fx.akashic("ok")
+        .args(["map", "--tag", "team:deploy", "--tag", "team:people"])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains(
+            "no relations join pages that carry the tags `team:deploy`, `team:people`",
+        ));
+    assert_eq!(fx.fake_log(), "", "map must not call Claude");
+}
+
+#[test]
+fn lint_reports_an_invalid_tag_in_sources_json() {
+    let fx = Fixture::new();
+    let id = ingest_as(&fx, "fake-page", "content\n", &["--tag", "urgent"]);
+    let path = fx.kb().join("sources.json");
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, text.replace("\"urgent\"", "\"Not A Tag\"")).unwrap();
+
+    fx.akashic("ok")
+        .arg("lint")
+        .assert()
+        .code(1)
+        .stdout(predicate::str::contains(format!(
+            "error  sources.json: source `{id}` has an invalid tag `Not A Tag`: a tag uses lowercase letters"
+        )));
 }

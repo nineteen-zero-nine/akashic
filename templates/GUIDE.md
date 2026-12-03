@@ -21,6 +21,9 @@ knowledge bases on this machine. Each one covers its own domain.
   Read the pages you need at those paths. `index.md` lists every page.
 - To search several knowledge bases, repeat `--kb` or pass `--all-kbs`; each
   result then names its knowledge base. Other commands work on one.
+- Sources carry tags, such as `project:water-drop`, and a page carries the
+  tags of its sources. `--tag <tag>` keeps `search`, `ask` and `map` to the
+  pages that carry it; repeat it to require several.
 - Use `ask` when the answer is spread over several pages or you do not know
   the terms. It prints the answer and the pages it rests on.
 - If `search` finds nothing, try other words or `ask` before concluding the
@@ -42,6 +45,10 @@ knowledge bases on this machine. Each one covers its own domain.
 - `akashic ingest <file | URL | ->` captures a source and has Claude fold it
   into the wiki. To record something you learned:
   `echo "what you learned" | akashic ingest - --title "short name"`.
+- `--tag <tag>` on `ingest` tags the source, even one captured before.
+  `akashic tag <source-id>... --tag <tag>` tags captured sources; `--remove`
+  takes the tags off. A tag is lowercase letters, digits and hyphens,
+  optionally after one `key:`.
 - When `ask` shows the knowledge base lacks something and you find it
   elsewhere, ingest it into the knowledge base whose domain it belongs to.
 - `akashic verify` checks draft pages against their sources; `--fix` also
@@ -51,8 +58,8 @@ knowledge bases on this machine. Each one covers its own domain.
   pushes. Run it before adding knowledge on a machine that may be behind, and
   after adding it.
 
-`ingest` and `verify` refuse to run when the folder has uncommitted changes,
-and commit their own work.
+`ingest`, `verify` and `tag` refuse to run when the folder has uncommitted
+changes, and commit their own work.
 
 ## Exit codes
 

@@ -7,6 +7,7 @@ use serde::Serialize;
 use crate::kb::Kb;
 use crate::page::{self, Page, State};
 use crate::relation::Kind;
+use crate::tag::{self, Filter};
 
 /// The search for loops stops after finding this many.
 const MAX_LOOPS: usize = 50;
@@ -18,6 +19,8 @@ const TOP_INFLUENCE: usize = 10;
 pub struct Options {
     /// Whether archived pages take part.
     pub archived: bool,
+    /// Only pages that carry every one of these tags take part.
+    pub tags: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -158,7 +161,8 @@ impl Map {
 /// knowledge base.
 pub fn run(kb: &Kb, focus: Option<&str>, options: &Options) -> Result<Map> {
     let wiki = page::load_wiki(kb)?;
-    let (graph, lint_problems) = build(kb, &wiki.pages, options);
+    let filter = Filter::new(kb, &wiki.pages, &options.tags)?;
+    let (graph, lint_problems) = build(kb, &wiki.pages, options, filter.as_ref());
     let (loops, loops_cut_short) = graph.loops();
 
     let Some(given) = focus else {
@@ -174,6 +178,15 @@ pub fn run(kb: &Kb, focus: Option<&str>, options: &Options) -> Result<Map> {
         .unwrap_or_default();
     let slug = name.strip_suffix(".md").unwrap_or(&name);
     let Some(at) = graph.nodes.iter().position(|node| node.slug == slug) else {
+        if let Some(filter) = &filter
+            && !filter.contains(slug)
+            && wiki.pages.iter().any(|page| page.slug == slug)
+        {
+            bail!(
+                "`{slug}` does not carry the {}",
+                tag::describe(&filter.tags)
+            );
+        }
         if wiki.pages.iter().any(|page| page.slug == slug) {
             bail!("`{slug}` is archived; pass --archived to map archived pages too");
         }
@@ -191,12 +204,14 @@ pub fn run(kb: &Kb, focus: Option<&str>, options: &Options) -> Result<Map> {
 }
 
 /// The graph of the pages that are not hidden, and the number of relation
-/// lines that lint would report.
-fn build(kb: &Kb, pages: &[Page], options: &Options) -> (Graph, usize) {
+/// lines that lint would report. A page is hidden when it is archived, or
+/// outside `filter`.
+fn build(kb: &Kb, pages: &[Page], options: &Options, filter: Option<&Filter>) -> (Graph, usize) {
     let state = |page: &Page| page.meta.as_ref().ok().map(|meta| meta.state);
     let shown: Vec<&Page> = pages
         .iter()
         .filter(|page| options.archived || state(page) != Some(State::Archived))
+        .filter(|page| filter.is_none_or(|filter| filter.contains(&page.slug)))
         .collect();
     let index: BTreeMap<&str, usize> = shown
         .iter()
@@ -226,8 +241,8 @@ fn build(kb: &Kb, pages: &[Page], options: &Options) -> (Graph, usize) {
         lint_problems += page.relation_problems.len();
         for relation in &page.relations {
             let Some(&to) = index.get(relation.target.as_str()) else {
-                // A hidden archived page is left out quietly; a page that
-                // does not exist is a broken link.
+                // A hidden page is left out quietly; a page that does not
+                // exist is a broken link.
                 lint_problems += usize::from(!exists.contains(relation.target.as_str()));
                 continue;
             };

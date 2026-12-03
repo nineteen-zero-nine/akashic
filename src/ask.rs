@@ -8,6 +8,7 @@ use crate::agent;
 use crate::git;
 use crate::kb::{self, Kb};
 use crate::page::{self, Page, State, Wiki};
+use crate::tag::{self, Filter};
 use crate::text::{Quote, find_quote, normalize};
 
 const ANSWER_SCHEMA: &str = r#"{"type":"object","properties":{"answered":{"type":"boolean"},"answer":{"type":"string"},"evidence":{"type":"array","items":{"type":"object","properties":{"page":{"type":"string"},"quote":{"type":"string"}},"required":["page","quote"]}}},"required":["answered","answer","evidence"]}"#;
@@ -41,11 +42,25 @@ pub struct Answer {
 /// quote the pages it relies on, and akashic checks every quote, so an answer
 /// that comes back is tied to text that is really in the knowledge base.
 ///
+/// With `tags`, the answer may rest only on the pages that carry all of them,
+/// and akashic rejects evidence from any other page.
+///
 /// Nothing is written or committed.
-pub fn run(kb: &Kb, question: &str) -> Result<Answer> {
+pub fn run(kb: &Kb, question: &str, tags: &[String]) -> Result<Answer> {
     let question = question.trim();
     if question.is_empty() {
         bail!("ask needs a question");
+    }
+    let filter = Filter::new(kb, &page::load_wiki(kb)?.pages, tags)?;
+    if let Some(filter) = &filter
+        && filter.pages.is_empty()
+    {
+        return Ok(Answer {
+            answered: false,
+            answer: format!("No page carries the {}.", tag::describe(&filter.tags)),
+            pages: Vec::new(),
+            cost_usd: 0.0,
+        });
     }
     let schema_path = kb.path(kb::SCHEMA_FILE);
     let system = std::fs::read_to_string(&schema_path)
@@ -56,7 +71,7 @@ pub fn run(kb: &Kb, question: &str) -> Result<Answer> {
 
     let mut outcome = agent::run(
         kb,
-        &prompt(question),
+        &prompt(question, filter.as_ref()),
         &system,
         ANSWER_SCHEMA,
         agent::READER_TOOLS,
@@ -64,7 +79,7 @@ pub fn run(kb: &Kb, question: &str) -> Result<Answer> {
     )?;
     let mut cost_usd = outcome.cost_usd;
     let wiki = page::load_wiki(kb)?;
-    let (mut answer, mut problems) = evaluate(kb, &wiki, &outcome.structured)?;
+    let (mut answer, mut problems) = evaluate(kb, &wiki, &outcome.structured, filter.as_ref())?;
 
     if !problems.is_empty()
         && let Some(session) = outcome.session_id.clone()
@@ -80,7 +95,7 @@ pub fn run(kb: &Kb, question: &str) -> Result<Answer> {
         )?;
         // A resumed session reports the cost of the whole session.
         cost_usd = cost_usd.max(outcome.cost_usd);
-        (answer, problems) = evaluate(kb, &wiki, &outcome.structured)?;
+        (answer, problems) = evaluate(kb, &wiki, &outcome.structured, filter.as_ref())?;
     }
 
     if before.is_some() && git::fingerprint(&kb.root).ok() != before {
@@ -96,13 +111,32 @@ pub fn run(kb: &Kb, question: &str) -> Result<Answer> {
     Ok(answer)
 }
 
-fn prompt(question: &str) -> String {
+fn prompt(question: &str, filter: Option<&Filter>) -> String {
+    let scope = match filter {
+        Some(filter) => format!(
+            "Use only the pages that carry the {}, listed below. Other pages in `index.md` \
+             and `wiki/` are out of scope: do not rely on them or follow links to them. \
+             akashic rejects evidence from any page not listed here.\n\
+             \n\
+             {}\n\
+             \n",
+            tag::describe(&filter.tags),
+            filter
+                .pages
+                .iter()
+                .map(|slug| format!("- `{}/{slug}.md`", kb::WIKI_DIR))
+                .collect::<Vec<_>>()
+                .join("\n")
+        ),
+        None => String::new(),
+    };
     format!(
         "Answer this question from the knowledge base, using only what its wiki pages say. \
          You are a reader: you cannot and must not change anything.\n\
          \n\
          Question: {question}\n\
          \n\
+         {scope}\
          How to look:\n\
          \n\
          1. Read `index.md`. It has one line per page: slug, title, state and summary.\n\
@@ -151,8 +185,13 @@ fn repair_prompt(problems: &[String]) -> String {
 }
 
 /// Turn the agent's report into an answer, and list everything in it that
-/// does not match the wiki on disk.
-fn evaluate(kb: &Kb, wiki: &Wiki, report: &Value) -> Result<(Answer, Vec<String>)> {
+/// does not match the wiki on disk, or that rests on a page outside `filter`.
+fn evaluate(
+    kb: &Kb,
+    wiki: &Wiki,
+    report: &Value,
+    filter: Option<&Filter>,
+) -> Result<(Answer, Vec<String>)> {
     let answered = report["answered"]
         .as_bool()
         .context("the answer does not say whether the question was answered")?;
@@ -168,11 +207,22 @@ fn evaluate(kb: &Kb, wiki: &Wiki, report: &Value) -> Result<(Answer, Vec<String>
         problems.push("`answer` is empty".to_string());
     }
     let by_slug: BTreeMap<&str, &Page> = wiki.pages.iter().map(|p| (p.slug.as_str(), p)).collect();
+    // The tags a page fails to carry, when it is outside the filter.
+    let outside = |slug: &str| {
+        filter
+            .filter(|filter| !filter.contains(slug))
+            .map(|filter| tag::describe(&filter.tags))
+    };
     if !answered {
-        // Saying what is missing needs no quotes, but any page it points to must exist.
+        // Saying what is missing needs no quotes, but any page it points to
+        // must exist and be in scope.
         for link in page::wikilinks(text) {
             if !by_slug.contains_key(link.as_str()) {
                 problems.push(format!("the answer names [[{link}]], which does not exist"));
+            } else if let Some(tags) = outside(&link) {
+                problems.push(format!(
+                    "the answer names [[{link}]], which does not carry the {tags}"
+                ));
             }
         }
         return Ok((answer, problems));
@@ -193,6 +243,12 @@ fn evaluate(kb: &Kb, wiki: &Wiki, report: &Value) -> Result<(Answer, Vec<String>
             problems.push(format!("`evidence` names page `{given}`, which does not exist"));
             continue;
         };
+        if let Some(tags) = outside(&page.slug) {
+            problems.push(format!(
+                "`evidence` names page `{given}`, which does not carry the {tags}"
+            ));
+            continue;
+        }
         if !page_text.contains_key(page.slug.as_str()) {
             let raw = std::fs::read_to_string(kb.path(&page.rel))
                 .with_context(|| format!("reading {}", page.rel))?;
@@ -227,6 +283,10 @@ fn evaluate(kb: &Kb, wiki: &Wiki, report: &Value) -> Result<(Answer, Vec<String>
     for link in page::wikilinks(text) {
         if !by_slug.contains_key(link.as_str()) {
             problems.push(format!("the answer names [[{link}]], which does not exist"));
+        } else if let Some(tags) = outside(&link) {
+            problems.push(format!(
+                "the answer names [[{link}]], which does not carry the {tags}"
+            ));
         } else if !page_text.contains_key(link.as_str()) {
             problems.push(format!(
                 "the answer names [[{link}]] and `evidence` has no quote from it"

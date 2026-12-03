@@ -7,6 +7,7 @@ use crate::lint;
 use crate::page::{self, State};
 use crate::relation::{self, Kind};
 use crate::source::{self, Captured, Source};
+use crate::tag;
 
 const REPORT_SCHEMA: &str = r#"{"type":"object","properties":{"ingested":{"type":"boolean"},"summary":{"type":"string"}},"required":["ingested","summary"]}"#;
 
@@ -16,9 +17,10 @@ struct Ingested {
     cost_usd: f64,
 }
 
-/// Capture a source, have Claude fold it into the wiki, check the result, and
-/// commit it. A run that fails the checks leaves the wiki exactly as it was.
-pub fn run(kb: &Kb, input: &str, title: Option<&str>) -> Result<()> {
+/// Capture a source with its `tags`, have Claude fold it into the wiki, check
+/// the result, and commit it. A run that fails the checks leaves the wiki
+/// exactly as it was. A source captured earlier gains the tags it lacks.
+pub fn run(kb: &Kb, input: &str, title: Option<&str>, tags: &[String]) -> Result<()> {
     git::ensure_repo(&kb.root)?;
     if !git::changed_paths(&kb.root)?.is_empty() {
         bail!(
@@ -27,15 +29,26 @@ pub fn run(kb: &Kb, input: &str, title: Option<&str>) -> Result<()> {
         );
     }
 
-    let source = match source::capture(kb, input, title)? {
+    let source = match source::capture(kb, input, title, tags)? {
         Captured::New(source) => {
             git::commit_all(&kb.root, &format!("source: add {}", source.id))?;
             eprintln!("captured {} as {}", source.id, source.file);
             source
         }
-        Captured::Existing(source) => {
+        Captured::Existing { source, tagged } => {
+            if !tagged.is_empty() {
+                tag::commit(kb, &[&source.id], &tagged, false)?;
+            }
             if is_used(kb, &source.id)? {
-                println!("already ingested as {}; nothing to do", source.id);
+                if tagged.is_empty() {
+                    println!("already ingested as {}; nothing to do", source.id);
+                } else {
+                    println!(
+                        "already ingested as {}; tagged it {}",
+                        source.id,
+                        tagged.join(", ")
+                    );
+                }
                 return Ok(());
             }
             eprintln!("{} was captured earlier but never ingested; retrying", source.id);

@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::io::Read;
 use std::path::Path;
 
@@ -23,6 +24,10 @@ pub struct Source {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
     pub added: String,
+    /// Labels that select part of the knowledge base, sorted, each once. The
+    /// pages that list this source carry them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
 }
 
 impl Source {
@@ -30,11 +35,33 @@ impl Source {
     pub fn reading_path(&self) -> &str {
         self.text.as_deref().unwrap_or(&self.file)
     }
+
+    /// Give the source those of `tags` it does not carry yet. Returns them,
+    /// sorted, each once.
+    pub fn add_tags(&mut self, tags: &[String]) -> Vec<String> {
+        let new: BTreeSet<&String> = tags.iter().filter(|tag| !self.tags.contains(tag)).collect();
+        let new: Vec<String> = new.into_iter().cloned().collect();
+        self.tags.extend(new.iter().cloned());
+        self.tags.sort();
+        self.tags.dedup();
+        new
+    }
+
+    /// Take `tags` off the source. Returns whether it carried any of them.
+    pub fn remove_tags(&mut self, tags: &[String]) -> bool {
+        let before = self.tags.len();
+        self.tags.retain(|tag| !tags.contains(tag));
+        self.tags.len() != before
+    }
 }
 
 pub enum Captured {
     New(Source),
-    Existing(Source),
+    /// Captured earlier. `tagged` lists the tags this capture added to it.
+    Existing {
+        source: Source,
+        tagged: Vec<String>,
+    },
 }
 
 pub fn load_manifest(kb: &Kb) -> Result<Vec<Source>> {
@@ -51,7 +78,7 @@ pub fn render_manifest(sources: &[Source]) -> Result<String> {
     Ok(text)
 }
 
-fn save_manifest(kb: &Kb, sources: &[Source]) -> Result<()> {
+pub fn save_manifest(kb: &Kb, sources: &[Source]) -> Result<()> {
     let path = kb.path(kb::MANIFEST_FILE);
     let text = render_manifest(sources)?;
     std::fs::write(&path, text).with_context(|| format!("writing {}", path.display()))
@@ -66,8 +93,8 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 
 /// Copy a source into `raw/` and record it in the manifest. `input` is a file
 /// path, an http(s) URL, or `-` for stdin. Content already captured is returned
-/// as `Existing` and nothing is written.
-pub fn capture(kb: &Kb, input: &str, title: Option<&str>) -> Result<Captured> {
+/// as `Existing`, and only `tags` it does not carry yet are written.
+pub fn capture(kb: &Kb, input: &str, title: Option<&str>, tags: &[String]) -> Result<Captured> {
     let (bytes, kind, origin, name, ext) = read_input(input)?;
     if bytes.is_empty() {
         bail!("source {input} is empty");
@@ -75,8 +102,13 @@ pub fn capture(kb: &Kb, input: &str, title: Option<&str>) -> Result<Captured> {
 
     let sha256 = sha256_hex(&bytes);
     let mut sources = load_manifest(kb)?;
-    if let Some(existing) = sources.iter().find(|s| s.sha256 == sha256) {
-        return Ok(Captured::Existing(existing.clone()));
+    if let Some(existing) = sources.iter_mut().find(|s| s.sha256 == sha256) {
+        let tagged = existing.add_tags(tags);
+        let source = existing.clone();
+        if !tagged.is_empty() {
+            save_manifest(kb, &sources)?;
+        }
+        return Ok(Captured::Existing { source, tagged });
     }
 
     let id = format!("{}-{}", slugify(title.unwrap_or(&name)), &sha256[..8]);
@@ -94,7 +126,7 @@ pub fn capture(kb: &Kb, input: &str, title: Option<&str>) -> Result<Captured> {
         None
     };
 
-    let source = Source {
+    let mut source = Source {
         id,
         origin,
         kind: kind.to_string(),
@@ -102,7 +134,9 @@ pub fn capture(kb: &Kb, input: &str, title: Option<&str>) -> Result<Captured> {
         sha256,
         text,
         added: kb::utc_now(),
+        tags: Vec::new(),
     };
+    source.add_tags(tags);
     sources.push(source.clone());
     save_manifest(kb, &sources)?;
     Ok(Captured::New(source))
