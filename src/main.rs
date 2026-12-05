@@ -1,5 +1,6 @@
 mod agent;
 mod ask;
+mod forget;
 mod git;
 mod github;
 mod ingest;
@@ -15,6 +16,7 @@ mod source;
 mod sync;
 mod tag;
 mod text;
+mod usage;
 mod verify;
 
 use std::path::PathBuf;
@@ -100,6 +102,17 @@ enum Command {
         #[arg(long)]
         fix: bool,
         /// Print the results as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Delete the pages that searches and questions stopped finding, and the
+    /// links to them, without calling Claude. `ingest` runs it too
+    Forget {
+        /// Change nothing; list every page's strength, weakest first, and
+        /// mark the pages that would be forgotten
+        #[arg(long)]
+        dry_run: bool,
+        /// Print the result as JSON
         #[arg(long)]
         json: bool,
     },
@@ -402,6 +415,15 @@ fn run(cli: Cli) -> Result<ExitCode> {
             }
             if flagged > 0 {
                 return Ok(ExitCode::from(1));
+            }
+        }
+        Command::Forget { dry_run, json } => {
+            let kb = one_kb(&cli.kb)?;
+            let summary = forget::run(&kb, dry_run)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&summary)?);
+            } else {
+                print!("{}", forget::render(&summary, kb.config.decay.threshold));
             }
         }
         Command::Search {

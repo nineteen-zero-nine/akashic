@@ -28,6 +28,9 @@ knowledge bases on this machine. Each one covers its own domain.
   the terms. It prints the answer and the pages it rests on.
 - If `search` finds nothing, try other words or `ask` before concluding the
   knowledge is missing.
+- `search` and `ask` record the pages they return. Pages they keep missing
+  lose strength and are forgotten: deleted after an `ingest`, or by `akashic
+  forget`. `akashic forget --dry-run` shows each page's strength.
 
 ## How far to trust a page
 
@@ -58,8 +61,8 @@ knowledge bases on this machine. Each one covers its own domain.
   pushes. Run it before adding knowledge on a machine that may be behind, and
   after adding it.
 
-`ingest`, `verify` and `tag` refuse to run when the folder has uncommitted
-changes, and commit their own work.
+`ingest`, `verify`, `tag` and `forget` refuse to run when the folder has
+uncommitted changes, and commit their own work.
 
 ## Exit codes
 
@@ -69,4 +72,4 @@ changes, and commit their own work.
   found errors, or `verify` flagged a page.
 - `2`: the command failed. The reason is on stderr.
 
-`search`, `ask`, `map`, `lint` and `verify` take `--json`.
+`search`, `ask`, `map`, `lint`, `verify` and `forget` take `--json`.

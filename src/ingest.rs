@@ -1,6 +1,9 @@
 use anyhow::{Context, Result, bail};
 
+use std::collections::BTreeSet;
+
 use crate::agent;
+use crate::forget;
 use crate::git;
 use crate::kb::{self, Kb};
 use crate::lint;
@@ -8,6 +11,7 @@ use crate::page::{self, State};
 use crate::relation::{self, Kind};
 use crate::source::{self, Captured, Source};
 use crate::tag;
+use crate::usage::Usage;
 
 const REPORT_SCHEMA: &str = r#"{"type":"object","properties":{"ingested":{"type":"boolean"},"summary":{"type":"string"}},"required":["ingested","summary"]}"#;
 
@@ -20,6 +24,10 @@ struct Ingested {
 /// Capture a source with its `tags`, have Claude fold it into the wiki, check
 /// the result, and commit it. A run that fails the checks leaves the wiki
 /// exactly as it was. A source captured earlier gains the tags it lacks.
+///
+/// The pages the ingest updated count as hits. Then the pages that went
+/// unused are forgotten, in a commit of their own; that failing does not
+/// undo the ingest.
 pub fn run(kb: &Kb, input: &str, title: Option<&str>, tags: &[String]) -> Result<()> {
     git::ensure_repo(&kb.root)?;
     if !git::changed_paths(&kb.root)?.is_empty() {
@@ -51,7 +59,14 @@ pub fn run(kb: &Kb, input: &str, title: Option<&str>, tags: &[String]) -> Result
                 }
                 return Ok(());
             }
-            eprintln!("{} was captured earlier but never ingested; retrying", source.id);
+            if kb.logged_ingests()?.contains(&source.id) {
+                eprintln!(
+                    "{} was ingested before, but its pages were forgotten; ingesting it again",
+                    source.id
+                );
+            } else {
+                eprintln!("{} was captured earlier but never ingested; retrying", source.id);
+            }
             source
         }
     };
@@ -69,6 +84,8 @@ pub fn run(kb: &Kb, input: &str, title: Option<&str>, tags: &[String]) -> Result
         }
     };
 
+    // HEAD is still the commit before the agent ran.
+    let before = git::committed_paths(&kb.root, kb::WIKI_DIR)?;
     lint::write_index(kb)?;
     append_log(kb, &source, &ingested)?;
     git::commit_all(
@@ -80,7 +97,50 @@ pub fn run(kb: &Kb, input: &str, title: Option<&str>, tags: &[String]) -> Result
     println!("  pages:   {}", ingested.pages.join(", "));
     println!("  summary: {}", ingested.summary);
     println!("  cost:    ${:.2}", ingested.cost_usd);
+
+    record_hits(kb, &ingested.pages, &before);
+    match forget::run(kb, false) {
+        Ok(summary) => {
+            let forgotten: Vec<&str> = summary.forgotten().map(|page| page.page.as_str()).collect();
+            if !forgotten.is_empty() {
+                println!("forgot {} page(s): {}", forgotten.len(), forgotten.join(", "));
+            }
+        }
+        Err(err) => eprintln!("warning: forgetting unused pages failed: {err:#}"),
+    }
     Ok(())
+}
+
+/// Count the pages an ingest changed: one that was in `before`, the pages of
+/// the last commit, was updated and gains a hit; one that was not is new and
+/// starts at full strength with no hit. A failure is only a warning, since
+/// the ingest is already committed.
+fn record_hits(kb: &Kb, changed: &[String], before: &BTreeSet<String>) {
+    let mut updated = Vec::new();
+    let mut created = Vec::new();
+    for rel in changed {
+        let Some(slug) = rel
+            .strip_prefix("wiki/")
+            .and_then(|name| name.strip_suffix(".md"))
+            .filter(|slug| page::is_slug(slug))
+        else {
+            continue;
+        };
+        if !kb.path(rel).is_file() {
+            continue;
+        }
+        if before.contains(rel) {
+            updated.push(slug.to_string());
+        } else {
+            created.push(slug.to_string());
+        }
+    }
+    if updated.is_empty() && created.is_empty() {
+        return;
+    }
+    if let Err(err) = Usage::open(kb).and_then(|mut usage| usage.record_ingest(&updated, &created)) {
+        eprintln!("warning: could not record page usage: {err:#}");
+    }
 }
 
 fn fold_into_wiki(kb: &Kb, source: &Source) -> Result<Ingested> {
