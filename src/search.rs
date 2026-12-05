@@ -5,6 +5,7 @@ use crate::kb::Kb;
 use crate::page::{self, State};
 use crate::source;
 use crate::tag::{self, Tags};
+use crate::usage;
 
 /// Words too common to tell pages apart. They are ignored unless the query
 /// has nothing else.
@@ -63,6 +64,9 @@ pub struct Hit {
 /// Rank the wiki pages of one or more knowledge bases by keyword match,
 /// without calling Claude. Pages matching more of the query's words come
 /// first; title, slug and summary matches weigh more than body matches.
+///
+/// Each knowledge base counts the search as an event for every page it could
+/// have returned, and a hit for every page it does return.
 pub fn run(kbs: &[Kb], query: &str, options: &Options) -> Result<Vec<Hit>> {
     let terms = terms(query);
     if terms.is_empty() {
@@ -77,8 +81,9 @@ pub fn run(kbs: &[Kb], query: &str, options: &Options) -> Result<Vec<Hit>> {
     });
 
     let mut hits = Vec::new();
+    let mut scopes = Vec::new();
     for kb in kbs {
-        collect(kb, &terms, phrase.as_deref(), options, &mut hits)?;
+        scopes.push(collect(kb, &terms, phrase.as_deref(), options, &mut hits)?);
     }
     hits.sort_by(|a, b| {
         b.terms_matched
@@ -88,29 +93,43 @@ pub fn run(kbs: &[Kb], query: &str, options: &Options) -> Result<Vec<Hit>> {
             .then(a.slug.cmp(&b.slug))
     });
     hits.truncate(options.limit);
+
+    // Only the pages shown are hits: a page cut by `--limit` was not found.
+    for (kb, scope) in kbs.iter().zip(&scopes) {
+        let shown: Vec<String> = hits
+            .iter()
+            .filter(|hit| hit.kb == kb.label)
+            .map(|hit| hit.slug.clone())
+            .collect();
+        usage::record_event(kb, scope, &shown);
+    }
     Ok(hits)
 }
 
-/// Add the matching pages of one knowledge base to `hits`.
+/// Add the matching pages of one knowledge base to `hits`. Returns the slugs
+/// of the pages the search covered: those that pass the tag filter, archived
+/// pages included even when they are not searched, so that they age too.
 fn collect(
     kb: &Kb,
     terms: &[String],
     phrase: Option<&str>,
     options: &Options,
     hits: &mut Vec<Hit>,
-) -> Result<()> {
+) -> Result<Vec<String>> {
     let sources = source::load_manifest(kb)?;
     let tags = Tags::new(&sources);
+    let mut scope = Vec::new();
     for page in page::load_wiki(kb)?.pages {
         let (title, summary, state) = match &page.meta {
             Ok(meta) => (meta.title.clone(), meta.summary.clone(), Some(meta.state)),
             Err(_) => (page.slug.clone(), String::new(), None),
         };
-        if state == Some(State::Archived) && !options.archived {
-            continue;
-        }
         let page_tags = tags.of(&page);
         if !tag::matches(&page_tags, &options.tags) {
+            continue;
+        }
+        scope.push(page.slug.clone());
+        if state == Some(State::Archived) && !options.archived {
             continue;
         }
         let text = std::fs::read_to_string(kb.path(&page.rel))
@@ -190,7 +209,7 @@ fn collect(
         });
     }
 
-    Ok(())
+    Ok(scope)
 }
 
 /// `labelled` puts the knowledge base in front of each page, for a search

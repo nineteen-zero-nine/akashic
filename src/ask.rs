@@ -10,6 +10,7 @@ use crate::kb::{self, Kb};
 use crate::page::{self, Page, State, Wiki};
 use crate::tag::{self, Filter};
 use crate::text::{Quote, find_quote, normalize};
+use crate::usage;
 
 const ANSWER_SCHEMA: &str = r#"{"type":"object","properties":{"answered":{"type":"boolean"},"answer":{"type":"string"},"evidence":{"type":"array","items":{"type":"object","properties":{"page":{"type":"string"},"quote":{"type":"string"}},"required":["page","quote"]}}},"required":["answered","answer","evidence"]}"#;
 
@@ -45,13 +46,16 @@ pub struct Answer {
 /// With `tags`, the answer may rest only on the pages that carry all of them,
 /// and akashic rejects evidence from any other page.
 ///
-/// Nothing is written or committed.
+/// Nothing in the knowledge base is written or committed. An answer counts
+/// as an event for every page in scope, and a hit for every page it cites,
+/// in the usage database inside `.git`.
 pub fn run(kb: &Kb, question: &str, tags: &[String]) -> Result<Answer> {
     let question = question.trim();
     if question.is_empty() {
         bail!("ask needs a question");
     }
-    let filter = Filter::new(kb, &page::load_wiki(kb)?.pages, tags)?;
+    let pages = page::load_wiki(kb)?.pages;
+    let filter = Filter::new(kb, &pages, tags)?;
     if let Some(filter) = &filter
         && filter.pages.is_empty()
     {
@@ -108,6 +112,13 @@ pub fn run(kb: &Kb, question: &str, tags: &[String]) -> Result<Answer> {
         );
     }
     answer.cost_usd = cost_usd;
+
+    let scope: Vec<String> = match &filter {
+        Some(filter) => filter.pages.iter().cloned().collect(),
+        None => pages.into_iter().map(|page| page.slug).collect(),
+    };
+    let cited: Vec<String> = answer.pages.iter().map(|page| page.slug.clone()).collect();
+    usage::record_event(kb, &scope, &cited);
     Ok(answer)
 }
 

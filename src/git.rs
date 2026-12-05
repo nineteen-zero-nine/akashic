@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::Command;
 
@@ -62,6 +63,16 @@ pub fn changed_paths(root: &Path) -> Result<Vec<String>> {
         }
     }
     Ok(paths)
+}
+
+/// Paths (relative to `root`) of the files under `dir` in the last commit.
+pub fn committed_paths(root: &Path, dir: &str) -> Result<BTreeSet<String>> {
+    let out = run(root, &["ls-tree", "-r", "-z", "--name-only", "HEAD", "--", dir])?;
+    Ok(out
+        .split('\0')
+        .filter(|path| !path.is_empty())
+        .map(str::to_string)
+        .collect())
 }
 
 /// A string that changes whenever the uncommitted state of the tree changes.

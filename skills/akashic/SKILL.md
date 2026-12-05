@@ -46,6 +46,10 @@ a knowledge base folder. If none fits, say so; do not guess.
 - `validated` pages had every claim checked against its source. `draft` pages
   were not checked: usable, but tell the user when you rely on one.
   `archived` pages are history only.
+- `search` and `ask` record which pages they return, and akashic forgets the
+  pages that go unused: `ingest` deletes them, with the links to them.
+  `akashic forget --dry-run --kb <name>` lists every page's strength and the
+  ones that would go. Run `akashic forget` itself only when the user asks.
 - A sentence starting with "Inference:" is the author's reasoning, not a
   source's statement. A `## Conflicts` section holds contradicting claims:
   report both and say which is newer.

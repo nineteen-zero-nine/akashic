@@ -10,3 +10,19 @@ version = 1
 
 # Spending cap in US dollars for each Claude run.
 # max_budget_usd = 2.0
+
+[decay]
+# Pages that searches and questions stop finding lose strength and are
+# forgotten. Every `cycle` searches and questions that could have found a
+# page, its strength is multiplied by 1 - rate / (1 + its hits so far).
+
+# Searches and questions per cycle. Default: 20.
+# cycle = 20
+
+# Strength that a page never found loses each cycle, above 0 and at most 1.
+# Default: 0.5.
+# rate = 0.5
+
+# Pages whose strength falls below this, above 0 and below 1, are deleted.
+# Default: 0.1.
+# threshold = 0.1

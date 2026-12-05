@@ -64,7 +64,7 @@ Inside the knowledge base's folder, you can leave `--kb` out.
 
 | Command | Cost |
 |---|---|
-| `search`, `map`, `lint`, `index`, `sync` | none, instant |
+| `search`, `map`, `lint`, `index`, `sync`, `forget` | none, instant |
 | `ingest`, `verify`, `ask` | one Claude run each: a few seconds, a few cents |
 
 ## Let your agent use it
@@ -101,9 +101,57 @@ In a page:
 - A `## Conflicts` section holds claims that contradict each other, side by
   side.
 
-Nothing is deleted. When `verify` flags a claim that its source does not
-support, the page stays a draft; `akashic verify --fix` has Claude correct it
-and checks it again.
+When `verify` flags a claim that its source does not support, the page stays
+a draft; `akashic verify --fix` has Claude correct it and checks it again.
+Only pages that nobody uses are deleted, as the next section explains.
+
+## Unused pages are forgotten
+
+A knowledge base fills up with pages nobody needs any more, and they crowd
+`search`, `ask` and `index.md`. akashic deletes them on its own.
+
+- Each page has a strength between 0 and 1. A new page starts at 1.
+- A page is hit when `search` returns it, when `ask` cites it, or when an
+  `ingest` changes it. A hit puts its strength back to 1.
+- Every `search` and `ask` counts for the pages it covered, whether it found
+  them or not: the pages that carry its `--tag`, archived pages included.
+  Every `cycle` of them, a page's strength is multiplied by
+  `1 − rate / (1 + hits)`, where `hits` counts all its hits so far. A page
+  that was often useful fades slowly.
+- A page whose strength falls below `threshold` is forgotten: its file is
+  deleted, the links to it become plain text, the relations to it are
+  dropped, and the change is committed.
+
+With the defaults, a page that is never hit is forgotten after 80 searches and
+questions that covered it, and a page hit 9 times after 900 without a hit.
+Since only the searches that cover a page count, the pages of a project
+nobody works on do not age while another project is searched with `--tag`.
+
+`ingest` forgets after each run, in a commit of its own. You can also run it
+yourself:
+
+```
+akashic forget --dry-run   every page's strength, and which ones would go
+akashic forget             forget them now
+```
+
+The pages stay in the git history, and `log.md` names them. A page that linked
+to them keeps its state: removing a link does not weaken its claims. Their
+sources stay in `raw/`, so ingesting the same file again rebuilds them.
+
+The settings go in `akashic.toml`:
+
+```toml
+[decay]
+cycle = 20       # searches and questions per cycle
+rate = 0.5       # strength that a page never hit loses each cycle
+threshold = 0.1  # pages weaker than this are forgotten
+```
+
+Usage is recorded for each copy of a knowledge base, in
+`.git/akashic/usage.sqlite`, which git does not track. `sync` does not carry
+it, so searches made on another copy do not count here; only the deletions
+travel, as ordinary commits.
 
 ## What affects what
 
@@ -224,6 +272,7 @@ akashic verify [PAGES]              check draft pages against their sources
 akashic search WORDS                find pages by keyword
 akashic ask "QUESTION"              an answer, with the pages it rests on
 akashic map [PAGE]                  what affects what, and the feedback loops
+akashic forget [--dry-run]          delete the pages that go unused
 akashic lint                        check the structure
 akashic index                       regenerate index.md
 akashic sync                        pull from the git remote, merge and push
@@ -234,7 +283,8 @@ akashic guide                       the usage guide for agents
 command, else the `AKASHIC_KB` variable, else the knowledge base the current
 folder is in.
 
-**Scripts.** `search`, `ask`, `map`, `lint` and `verify` take `--json`.
+**Scripts.** `search`, `ask`, `map`, `lint`, `verify` and `forget` take
+`--json`.
 
 | Exit code | Means |
 |---|---|
@@ -246,7 +296,7 @@ folder is in.
 hand.
 
 ```
-akashic.toml    marks the root; the Claude binary, the model and a spending cap
+akashic.toml    marks the root; Claude settings and how pages decay
 GUIDE.md        how an agent uses the knowledge base
 SCHEMA.md       how an agent writes its pages
 raw/            the sources, captured once and never changed
@@ -256,8 +306,12 @@ index.md        every page, generated
 log.md          what was done, and when
 ```
 
-`ingest`, `verify` and `tag` refuse to run when the folder has uncommitted
-changes, and commit their own work.
+How often each page is used is kept outside the tree, in
+`.git/akashic/usage.sqlite`, created on first use. It belongs to this copy
+only.
+
+`ingest`, `verify`, `tag` and `forget` refuse to run when the folder has
+uncommitted changes, and commit their own work.
 
 **Settings.** The names and the `[github]` section live in
 `~/.config/akashic/config.toml`; `AKASHIC_CONFIG` names another file.

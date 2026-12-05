@@ -34,8 +34,8 @@ that breaks them is rolled back.
 - `state` is `draft` for anything you write or change. `validated` is set only
   by a verification pass, never during an ingest. `archived` marks a page kept
   for history.
-- You cannot delete pages. To retire one, set `state: archived` and link to
-  its replacement.
+- You cannot delete pages. akashic forgets the pages that go unused. To
+  retire a page yourself, set `state: archived` and link to its replacement.
 
 ## Citations
 

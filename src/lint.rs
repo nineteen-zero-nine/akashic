@@ -75,7 +75,7 @@ pub fn run(kb: &Kb, options: Options) -> Result<Report> {
     for (path, problem) in &wiki.stray {
         report.error(path, problem.clone());
     }
-    check_pages(&wiki.pages, &sources, &mut report);
+    check_pages(&wiki.pages, &sources, &kb.logged_ingests()?, &mut report);
 
     if options.check_index {
         let current = std::fs::read_to_string(kb.path(kb::INDEX_FILE)).unwrap_or_default();
@@ -147,7 +147,14 @@ fn check_sources(kb: &Kb, sources: &[Source], report: &mut Report) -> Result<()>
     Ok(())
 }
 
-fn check_pages(pages: &[Page], sources: &[Source], report: &mut Report) {
+/// Check links, citations, relations and front matter, and that every source
+/// is used. `ingested` holds the sources that `log.md` records as ingested.
+fn check_pages(
+    pages: &[Page],
+    sources: &[Source],
+    ingested: &BTreeSet<String>,
+    report: &mut Report,
+) {
     let source_ids: BTreeSet<&str> = sources.iter().map(|s| s.id.as_str()).collect();
     let slugs: BTreeSet<&str> = pages.iter().map(|p| p.slug.as_str()).collect();
     let mut inbound: BTreeMap<&str, usize> = BTreeMap::new();
@@ -216,7 +223,9 @@ fn check_pages(pages: &[Page], sources: &[Source], report: &mut Report) {
         }
     }
     for source in sources {
-        if !used_sources.contains(source.id.as_str()) {
+        // An ingested source that no page uses lost its pages to `forget`;
+        // the source stays, so that ingesting it again rebuilds them.
+        if !used_sources.contains(source.id.as_str()) && !ingested.contains(&source.id) {
             report.warning(
                 &source.file,
                 format!("source `{}` is not used by any page", source.id),

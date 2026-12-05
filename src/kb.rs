@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -21,6 +22,7 @@ pub const WIKI_DIR: &str = "wiki";
 pub struct Config {
     pub version: u32,
     pub claude: ClaudeConfig,
+    pub decay: DecayConfig,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -29,6 +31,66 @@ pub struct ClaudeConfig {
     pub bin: Option<String>,
     pub model: Option<String>,
     pub max_budget_usd: Option<f64>,
+}
+
+/// How fast unused pages lose strength, from the `[decay]` table. A page's
+/// strength is multiplied by `1 - rate / (1 + hits)` every `cycle` searches
+/// and questions that could have found it, and the page is forgotten once its
+/// strength is below `threshold`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DecayConfig {
+    /// Searches and questions per cycle.
+    pub cycle: i64,
+    /// How much strength a page that was never hit loses each cycle.
+    pub rate: f64,
+    /// The strength below which a page is forgotten.
+    pub threshold: f64,
+}
+
+impl Default for DecayConfig {
+    /// The defaults: a page that is never hit is forgotten after 4 cycles of
+    /// 20 searches and questions.
+    fn default() -> DecayConfig {
+        DecayConfig {
+            cycle: 20,
+            rate: 0.5,
+            threshold: 0.1,
+        }
+    }
+}
+
+impl DecayConfig {
+    /// Refuse values the decay model cannot work with, saying which key to fix.
+    pub fn check(&self) -> Result<()> {
+        let defaults = DecayConfig::default();
+        if self.cycle < 1 {
+            bail!(
+                "`cycle` in [decay] must be a whole number of 1 or more, not {}; it counts the \
+                 searches and questions in a cycle (default {})",
+                self.cycle,
+                defaults.cycle
+            );
+        }
+        // Written so that NaN fails too.
+        if !(self.rate > 0.0 && self.rate <= 1.0) {
+            bail!(
+                "`rate` in [decay] must be above 0 and at most 1, not {}; it is how much strength \
+                 an unused page loses each cycle (default {})",
+                self.rate,
+                defaults.rate
+            );
+        }
+        if !(self.threshold > 0.0 && self.threshold < 1.0) {
+            bail!(
+                "`threshold` in [decay] must be above 0 and below 1, not {}; pages weaker than \
+                 it are forgotten (default {})",
+                self.threshold,
+                defaults.threshold
+            );
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug)]
@@ -100,6 +162,10 @@ impl Kb {
             .with_context(|| format!("reading {}", config_path.display()))?;
         let config: Config =
             toml::from_str(&text).with_context(|| format!("parsing {}", config_path.display()))?;
+        config
+            .decay
+            .check()
+            .with_context(|| format!("checking {}", config_path.display()))?;
         let root = root
             .canonicalize()
             .with_context(|| format!("resolving {}", root.display()))?;
@@ -140,6 +206,32 @@ impl Kb {
         write!(file, "\n## [{}] {heading}\n\n{}\n", utc_now(), body.trim_end())
             .with_context(|| format!("writing {}", path.display()))
     }
+
+    /// The ids of the sources that `log.md` records as ingested, from its
+    /// `ingest | <id>` entries. Only a successful ingest writes one.
+    pub fn logged_ingests(&self) -> Result<BTreeSet<String>> {
+        let path = self.path(LOG_FILE);
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            // A knowledge base without a log has recorded nothing yet.
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(err) => {
+                return Err(err).with_context(|| format!("reading {}", path.display()));
+            }
+        };
+        Ok(ingests_in_log(&text))
+    }
+}
+
+/// The source ids of the `## [<timestamp>] ingest | <id>` headings in a log.
+fn ingests_in_log(log: &str) -> BTreeSet<String> {
+    log.lines()
+        .filter_map(|line| line.strip_prefix("## ["))
+        .filter_map(|rest| rest.split_once("] "))
+        .filter_map(|(_, heading)| heading.strip_prefix("ingest | "))
+        .map(|id| id.trim().to_string())
+        .filter(|id| !id.is_empty())
+        .collect()
 }
 
 /// Current time as an ISO 8601 UTC timestamp, e.g. `2026-11-26T21:40:00Z`.
@@ -180,6 +272,48 @@ fn civil_from_days(days: i64) -> (i64, i64, i64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decay_settings_default_and_reject_values_out_of_range() {
+        let config: Config = toml::from_str("version = 1\n").unwrap();
+        assert_eq!(config.decay.cycle, 20);
+        assert_eq!(config.decay.rate, 0.5);
+        assert_eq!(config.decay.threshold, 0.1);
+        config.decay.check().unwrap();
+
+        let config: Config = toml::from_str("[decay]\ncycle = 1\nrate = 1\n").unwrap();
+        assert_eq!((config.decay.cycle, config.decay.rate, config.decay.threshold), (1, 1.0, 0.1));
+        config.decay.check().unwrap();
+
+        for (table, key) in [
+            ("cycle = 0", "`cycle`"),
+            ("cycle = -3", "`cycle`"),
+            ("rate = 0", "`rate`"),
+            ("rate = 1.5", "`rate`"),
+            ("rate = nan", "`rate`"),
+            ("threshold = 0", "`threshold`"),
+            ("threshold = 1", "`threshold`"),
+            ("threshold = -0.1", "`threshold`"),
+        ] {
+            let config: Config = toml::from_str(&format!("[decay]\n{table}\n")).unwrap();
+            let err = config.decay.check().unwrap_err().to_string();
+            assert!(err.starts_with(key), "{table}: {err}");
+        }
+        assert!(toml::from_str::<Config>("[decay]\ncycles = 3\n").is_err());
+    }
+
+    #[test]
+    fn the_log_tells_which_sources_were_ingested() {
+        let log = "# Log\n\n## [2026-01-01T00:00:00Z] init\n\n\
+                   ## [2026-01-02T00:00:00Z] ingest | notes-1a2b3c4d\n\nAdded.\n\n\
+                   ## [2026-01-03T00:00:00Z] tag | other-5e6f7a8b\n\n\
+                   ingest | not-a-heading\n\
+                   ## [2026-01-04T00:00:00Z] forget | 1 page(s)\n";
+        assert_eq!(
+            ingests_in_log(log).into_iter().collect::<Vec<_>>(),
+            ["notes-1a2b3c4d"]
+        );
+    }
 
     #[test]
     fn formats_known_timestamps() {

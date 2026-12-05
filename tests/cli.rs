@@ -2695,3 +2695,491 @@ fn lint_reports_an_invalid_tag_in_sources_json() {
             "error  sources.json: source `{id}` has an invalid tag `Not A Tag`: a tag uses lowercase letters"
         )));
 }
+
+/// Make every search or question a whole cycle, so that pages age quickly,
+/// and commit the setting.
+fn decay_every_event(fx: &Fixture) {
+    let path = fx.kb().join("akashic.toml");
+    let config = std::fs::read_to_string(&path).unwrap();
+    assert!(config.contains("\n[decay]\n"), "{config}");
+    std::fs::write(&path, config.replacen("\n[decay]\n", "\n[decay]\ncycle = 1\n", 1)).unwrap();
+    fx.git(&["commit", "-q", "-am", "decay every event"]);
+}
+
+/// Bring the index up to date with the pages a test wrote, and commit them.
+fn commit_pages(fx: &Fixture) {
+    fx.akashic("ok").arg("index").assert().success();
+    fx.git(&["add", "-A"]);
+    fx.git(&["commit", "-q", "-m", "pages"]);
+}
+
+/// What `forget --dry-run --json` reports.
+fn dry_run(fx: &Fixture) -> serde_json::Value {
+    let out = stdout_of(
+        fx.akashic("ok")
+            .args(["forget", "--dry-run", "--json"])
+            .assert()
+            .success(),
+    );
+    serde_json::from_str(&out).unwrap()
+}
+
+/// The entry of the page `slug` in `forget --dry-run --json`.
+fn strength_of(fx: &Fixture, slug: &str) -> serde_json::Value {
+    dry_run(fx)["pages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|page| page["slug"] == slug)
+        .cloned()
+        .unwrap_or_else(|| panic!("no page {slug} in the dry run"))
+}
+
+/// Strength, hits and whole cycles since the last hit of the page `slug`.
+fn decay_of(fx: &Fixture, slug: &str) -> (f64, i64, i64) {
+    let page = strength_of(fx, slug);
+    (
+        page["strength"].as_f64().unwrap(),
+        page["hits"].as_i64().unwrap(),
+        page["cycles"].as_i64().unwrap(),
+    )
+}
+
+fn close(a: f64, b: f64) -> bool {
+    (a - b).abs() < 1e-9
+}
+
+fn search_for(fx: &Fixture, words: &str) -> assert_cmd::assert::Assert {
+    fx.akashic("ok")
+        .arg("search")
+        .args(words.split_whitespace())
+        .assert()
+}
+
+#[test]
+fn a_page_that_searches_never_return_loses_strength_and_forget_deletes_it_in_its_own_commit() {
+    let fx = Fixture::new();
+    decay_every_event(&fx);
+    write_page(&fx, "job-queue", "Job queue", "The job queue is stored in Postgres.", "draft", "Workers poll it.\n");
+    write_page(&fx, "networking", "Networking", "How services reach each other.", "draft", "Hosts talk.\n");
+    commit_pages(&fx);
+    assert_eq!(decay_of(&fx, "networking"), (1.0, 0, 0));
+
+    for _ in 0..3 {
+        search_for(&fx, "postgres").success();
+    }
+    // 0.5 ^ 3 is still above the threshold.
+    assert_eq!(decay_of(&fx, "networking"), (0.125, 0, 3));
+    assert!(!strength_of(&fx, "networking")["forgotten"].as_bool().unwrap());
+    search_for(&fx, "postgres").success();
+    let summary = dry_run(&fx);
+    assert_eq!(summary["dry_run"], true);
+    // Weakest first.
+    assert_eq!(summary["pages"][0]["slug"], "networking");
+    assert_eq!(summary["pages"][0]["page"], "wiki/networking.md");
+    assert_eq!(summary["pages"][0]["title"], "Networking");
+    assert_eq!(summary["pages"][0]["strength"], 0.0625);
+    assert_eq!(summary["pages"][0]["forgotten"], true);
+    assert_eq!(summary["pages"][1]["forgotten"], false);
+    let text = stdout_of(fx.akashic("ok").args(["forget", "--dry-run"]).assert().success());
+    assert!(text.contains("forget  0.06  wiki/networking.md — Networking (0 hit(s), 4 cycle(s)"), "{text}");
+    assert!(text.contains("keep    1.00  wiki/job-queue.md"), "{text}");
+    assert!(text.contains("1 of 2 page(s) below the threshold 0.10 would be forgotten"), "{text}");
+
+    // Counting and the dry run changed nothing in the tree.
+    fx.assert_clean();
+    let commits = fx.commits().len();
+    assert!(fx.kb().join("wiki/networking.md").exists());
+
+    fx.akashic("ok")
+        .arg("forget")
+        .assert()
+        .success()
+        .stdout("forgot 1 page(s):\n  wiki/networking.md (strength 0.06)\n");
+    assert!(!fx.kb().join("wiki/networking.md").exists());
+    assert_eq!(fx.commits().len(), commits + 1);
+    assert_eq!(fx.commits().last().unwrap(), "forget: 1 page(s)");
+    let log = std::fs::read_to_string(fx.kb().join("log.md")).unwrap();
+    assert!(log.contains("] forget | 1 page(s)"), "{log}");
+    assert!(log.contains("- wiki/networking.md (0.06)"), "{log}");
+    let index = std::fs::read_to_string(fx.kb().join("index.md")).unwrap();
+    assert!(!index.contains("networking"), "{index}");
+    fx.assert_clean();
+    fx.akashic("ok").arg("lint").assert().success();
+
+    // Nothing left to forget: no commit.
+    fx.akashic("ok")
+        .arg("forget")
+        .assert()
+        .success()
+        .stdout("nothing to forget\n");
+    assert_eq!(fx.commits().len(), commits + 1);
+
+    // A page made again under the same name starts afresh.
+    write_page(&fx, "networking", "Networking", "Back again.", "draft", "Hosts talk.\n");
+    assert_eq!(decay_of(&fx, "networking"), (1.0, 0, 0));
+}
+
+#[test]
+fn pages_that_search_returns_stay_at_full_strength_but_a_page_cut_by_the_limit_ages() {
+    let fx = Fixture::new();
+    decay_every_event(&fx);
+    queue_pages(&fx);
+    commit_pages(&fx);
+
+    let out = stdout_of(search_for(&fx, "job queue --limit 1 --json").success());
+    let hits: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(hits.as_array().unwrap().len(), 1);
+    assert_eq!(hits[0]["slug"], "job-queue");
+    search_for(&fx, "job queue --limit 1").success();
+
+    assert_eq!(decay_of(&fx, "job-queue"), (1.0, 2, 0));
+    // It matches, but the limit kept it out of what the search returned.
+    assert_eq!(decay_of(&fx, "storage-decision"), (0.25, 0, 2));
+    fx.assert_clean();
+}
+
+#[test]
+fn a_search_with_a_tag_ages_only_the_pages_that_carry_the_tag_even_when_it_finds_nothing() {
+    let fx = Fixture::new();
+    decay_every_event(&fx);
+    ingest_as(&fx, "fake-page", "We chose Postgres.\n", &["--tag", "project:a"]);
+    ingest_as(&fx, "other-page", "We chose Redis.\n", &["--tag", "project:b"]);
+
+    for _ in 0..2 {
+        fx.akashic("ok")
+            .args(["search", "zebra", "--tag", "project:a"])
+            .assert()
+            .code(1);
+    }
+    assert_eq!(decay_of(&fx, "fake-page"), (0.25, 0, 2));
+    assert_eq!(decay_of(&fx, "other-page"), (1.0, 0, 0));
+
+    fx.akashic("ok")
+        .args(["search", "fact", "--tag", "project:b"])
+        .assert()
+        .success();
+    assert_eq!(decay_of(&fx, "other-page"), (1.0, 1, 0));
+    assert_eq!(decay_of(&fx, "fake-page"), (0.25, 0, 2));
+}
+
+#[test]
+fn archived_pages_age_and_are_forgotten_even_though_search_hides_them() {
+    let fx = Fixture::new();
+    decay_every_event(&fx);
+    queue_pages(&fx);
+    commit_pages(&fx);
+
+    for _ in 0..4 {
+        let out = stdout_of(search_for(&fx, "postgres").success());
+        assert!(!out.contains("old-redis-plan"), "{out}");
+    }
+    let archived = strength_of(&fx, "old-redis-plan");
+    assert_eq!(archived["strength"], 0.0625);
+    assert_eq!(archived["forgotten"], true);
+
+    fx.akashic("ok").arg("forget").assert().success();
+    assert!(!fx.kb().join("wiki/old-redis-plan.md").exists());
+    assert!(!fx.kb().join("wiki/networking.md").exists());
+    assert!(fx.kb().join("wiki/job-queue.md").exists());
+    assert_eq!(fx.commits().last().unwrap(), "forget: 2 page(s)");
+    fx.assert_clean();
+}
+
+#[test]
+fn a_page_that_ask_cites_counts_as_a_hit_and_every_answer_ages_the_pages_in_scope() {
+    let fx = Fixture::new();
+    decay_every_event(&fx);
+    ingest_postgres_note(&fx);
+    write_page(&fx, "networking", "Networking", "How services reach each other.", "draft", "Hosts talk.\n");
+    commit_pages(&fx);
+    let commits = fx.commits().len();
+
+    for _ in 0..2 {
+        fx.akashic("ok")
+            .env("FAKE_QUOTE", PAGE_QUOTE)
+            .args(["ask", "What did we choose?"])
+            .assert()
+            .success();
+    }
+    assert_eq!(decay_of(&fx, "fake-page"), (1.0, 2, 0));
+    assert_eq!(decay_of(&fx, "networking"), (0.25, 0, 2));
+
+    // An answer that the wiki does not hold cites nothing, but is an event.
+    fx.akashic("ok")
+        .env("FAKE_ASK", "unknown")
+        .args(["ask", "Who won?"])
+        .assert()
+        .code(1);
+    let (strength, hits, cycles) = decay_of(&fx, "fake-page");
+    assert!(close(strength, 1.0 - 0.5 / 3.0), "{strength}");
+    assert_eq!((hits, cycles), (2, 1));
+
+    // A tag that no page carries leaves nothing in scope, so nothing ages.
+    fx.akashic("ok")
+        .args(["ask", "Who won?", "--tag", "project:none"])
+        .assert()
+        .code(1);
+    assert_eq!(decay_of(&fx, "networking"), (0.125, 0, 3));
+
+    // Asking still writes nothing to the tree.
+    assert_eq!(fx.commits().len(), commits);
+    fx.assert_clean();
+}
+
+#[test]
+fn forget_turns_links_to_a_forgotten_page_into_text_and_drops_its_relations_without_demoting() {
+    let fx = Fixture::new();
+    decay_every_event(&fx);
+    write_page(
+        &fx,
+        "deploys",
+        "Deploys",
+        "How deploys go out.",
+        "validated",
+        "# Deploys\n\nDeploys go out daily; see [[incidents|the incident log]], \
+         [[incidents#causes]] and [[reviews]].\nRun `[[incidents]]` to list them.\n\n\
+         ## Relations\n\n\
+         - causes [[incidents]]: Inference: more deploys, more incidents.\n\
+         - depends-on [[reviews]]: Inference: a deploy waits for its review.\n",
+    );
+    write_page(&fx, "incidents", "Incidents", "What broke.", "draft", "Each one gets a postmortem.\n");
+    write_page(&fx, "reviews", "Reviews", "Who reviews.", "draft", "Deploys wait a day. See [[deploys]].\n");
+    commit_pages(&fx);
+    fx.akashic("ok").arg("lint").assert().success();
+
+    for _ in 0..4 {
+        search_for(&fx, "deploys").success();
+    }
+    let summary = dry_run(&fx);
+    assert_eq!(summary["unlinked"], serde_json::json!(["wiki/deploys.md"]));
+    fx.assert_clean();
+
+    let out = stdout_of(fx.akashic("ok").arg("forget").assert().success());
+    assert!(out.contains("forgot 1 page(s):\n  wiki/incidents.md (strength 0.06)\n"), "{out}");
+    assert!(out.contains("links to them removed from wiki/deploys.md"), "{out}");
+    assert!(!fx.kb().join("wiki/incidents.md").exists());
+
+    let deploys = std::fs::read_to_string(fx.kb().join("wiki/deploys.md")).unwrap();
+    assert!(
+        deploys.contains("see the incident log, incidents and [[reviews]].\n"),
+        "{deploys}"
+    );
+    // Code is not a link, so it stays as it was.
+    assert!(deploys.contains("Run `[[incidents]]` to list them."), "{deploys}");
+    assert!(!deploys.contains("causes [[incidents]]"), "{deploys}");
+    assert!(
+        deploys.contains("## Relations\n\n- depends-on [[reviews]]: Inference: a deploy waits for its review.\n"),
+        "{deploys}"
+    );
+    assert!(deploys.contains("state: validated"), "{deploys}");
+
+    let log = std::fs::read_to_string(fx.kb().join("log.md")).unwrap();
+    assert!(log.contains("Links to them removed from:\n\n- wiki/deploys.md"), "{log}");
+    fx.assert_clean();
+    let lint = stdout_of(fx.akashic("ok").arg("lint").assert().success());
+    assert!(lint.contains("0 error(s)"), "{lint}");
+}
+
+#[test]
+fn forget_refuses_a_dirty_tree_but_its_dry_run_does_not() {
+    let fx = Fixture::new();
+    queue_pages(&fx);
+
+    fx.akashic("ok")
+        .arg("forget")
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains(
+            "error: the knowledge base has uncommitted changes",
+        ));
+    let out = stdout_of(fx.akashic("ok").args(["forget", "--dry-run"]).assert().success());
+    assert!(out.contains("keep    1.00  wiki/networking.md — Networking (0 hit(s), 0 cycle(s)"), "{out}");
+    assert!(out.contains("0 of 4 page(s) below the threshold 0.10 would be forgotten"), "{out}");
+    assert_eq!(fx.commits().len(), 1);
+    fx.assert_clean_except_pages();
+}
+
+#[test]
+fn ingest_counts_a_hit_on_the_pages_it_updates_and_then_forgets_unused_pages_in_a_second_commit() {
+    let fx = Fixture::new();
+    decay_every_event(&fx);
+    ingest_as(&fx, "fake-page", "We chose Postgres.\n", &[]);
+    // A page an ingest creates is new: no hit yet.
+    assert_eq!(decay_of(&fx, "fake-page"), (1.0, 0, 0));
+    write_page(&fx, "networking", "Networking", "How services reach each other.", "draft", "Hosts talk.\n");
+    commit_pages(&fx);
+
+    for _ in 0..4 {
+        search_for(&fx, "zebra").code(1);
+    }
+    assert_eq!(decay_of(&fx, "fake-page"), (0.0625, 0, 4));
+    assert_eq!(decay_of(&fx, "networking"), (0.0625, 0, 4));
+
+    // The fake agent rewrites wiki/fake-page.md, which existed before.
+    let note = fx.note("second.md", "We moved to Postgres 17.\n");
+    let out = stdout_of(fx.akashic("ok").arg("ingest").arg(&note).assert().success());
+    assert!(out.contains("forgot 1 page(s): wiki/networking.md\n"), "{out}");
+    let id = manifest(&fx).last().unwrap()["id"].as_str().unwrap().to_string();
+    let commits = fx.commits();
+    assert_eq!(
+        commits[commits.len() - 2..],
+        [format!("ingest: {id}"), "forget: 1 page(s)".to_string()]
+    );
+    assert_eq!(decay_of(&fx, "fake-page"), (1.0, 1, 0));
+    assert!(!fx.kb().join("wiki/networking.md").exists());
+    fx.assert_clean();
+
+    // Nothing to forget: the ingest says nothing more and makes no second commit.
+    let note = fx.note("third.md", "Postgres 17 is fine.\n");
+    let out = stdout_of(fx.akashic("ok").arg("ingest").arg(&note).assert().success());
+    assert!(!out.contains("forgot"), "{out}");
+    assert!(fx.commits().last().unwrap().starts_with("ingest: "));
+}
+
+#[test]
+fn search_and_ask_still_succeed_with_a_warning_when_usage_cannot_be_recorded() {
+    let fx = Fixture::new();
+    ingest_postgres_note(&fx);
+    // A file where the database folder should be; the ingest created the folder.
+    let dir = fx.kb().join(".git/akashic");
+    assert!(dir.join("usage.sqlite").is_file());
+    std::fs::remove_dir_all(&dir).unwrap();
+    std::fs::write(&dir, "not a folder\n").unwrap();
+
+    let assert = fx
+        .akashic("ok")
+        .args(["search", "fact", "--json"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("warning: could not record page usage: "));
+    let hits: serde_json::Value = serde_json::from_str(&stdout_of(assert)).unwrap();
+    assert_eq!(hits[0]["slug"], "fake-page");
+    search_for(&fx, "zebra")
+        .code(1)
+        .stderr(predicate::str::contains("warning: could not record page usage: "));
+
+    fx.akashic("ok")
+        .env("FAKE_QUOTE", PAGE_QUOTE)
+        .args(["ask", "What did we choose?"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("A fact, see [[fake-page]]."))
+        .stderr(predicate::str::contains("warning: could not record page usage: "));
+    fx.assert_clean();
+}
+
+#[test]
+fn a_source_whose_pages_were_forgotten_is_not_called_unused_and_ingesting_it_again_rebuilds_them() {
+    let fx = Fixture::new();
+    decay_every_event(&fx);
+    let note = fx.note("decision.md", "We chose Postgres\nover SQLite for the job queue.\n");
+    fx.akashic("ok").arg("ingest").arg(&note).assert().success();
+    let id = manifest(&fx)[0]["id"].as_str().unwrap().to_string();
+    write_page(&fx, "networking", "Networking", "How services reach each other.", "draft", "Hosts talk.\n");
+    commit_pages(&fx);
+    for _ in 0..4 {
+        search_for(&fx, "hosts").success();
+    }
+    fx.akashic("ok").arg("forget").assert().success();
+    assert!(!fx.kb().join("wiki/fake-page.md").exists());
+    // The source stays.
+    assert!(fx.kb().join(manifest(&fx)[0]["file"].as_str().unwrap()).exists());
+
+    let lint = stdout_of(fx.akashic("ok").arg("lint").assert().success());
+    assert!(!lint.contains("is not used by any page"), "{lint}");
+
+    // A source captured but never ingested is still unused.
+    let other = fx.note("unread.md", "Nobody could read this.\n");
+    fx.akashic("unreadable").arg("ingest").arg(&other).assert().code(2);
+    let lint = stdout_of(fx.akashic("ok").arg("lint").assert().success());
+    assert!(lint.contains("is not used by any page"), "{lint}");
+    assert!(!lint.contains(&format!("source `{id}`")), "{lint}");
+
+    let calls = claude_calls(&fx, "Ingest source");
+    fx.akashic("ok")
+        .arg("ingest")
+        .arg(&note)
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(format!(
+            "{id} was ingested before, but its pages were forgotten; ingesting it again"
+        )))
+        .stderr(predicate::str::contains("never ingested").not());
+    assert_eq!(claude_calls(&fx, "Ingest source"), calls + 1);
+    assert!(fake_page(&fx).contains(&format!("[src:{id}]")));
+    assert_eq!(decay_of(&fx, "fake-page"), (1.0, 0, 0));
+    fx.assert_clean();
+}
+
+#[test]
+fn a_decay_setting_out_of_range_fails_with_exit_code_2() {
+    let fx = Fixture::new();
+    let path = fx.kb().join("akashic.toml");
+    let config = std::fs::read_to_string(&path).unwrap();
+    for (setting, problem) in [
+        ("cycle = 0", "`cycle` in [decay] must be a whole number of 1 or more, not 0"),
+        ("rate = 1.5", "`rate` in [decay] must be above 0 and at most 1, not 1.5"),
+        ("threshold = 1.0", "`threshold` in [decay] must be above 0 and below 1, not 1"),
+        ("halflife = 3", "unknown field `halflife`"),
+    ] {
+        std::fs::write(&path, config.replacen("\n[decay]\n", &format!("\n[decay]\n{setting}\n"), 1))
+            .unwrap();
+        for command in [&["search", "fact"][..], &["forget", "--dry-run"]] {
+            fx.akashic("ok")
+                .args(command)
+                .assert()
+                .code(2)
+                .stderr(predicate::str::contains(problem));
+        }
+    }
+}
+
+#[test]
+fn each_knowledge_base_a_search_reads_counts_its_own_usage() {
+    let fx = Fixture::new();
+    two_knowledge_bases(&fx);
+
+    search_for(&fx, "queue --kb alpha --kb beta").success();
+    let beta = |slug: &str| {
+        let out = stdout_of(
+            fx.akashic("ok")
+                .args(["forget", "--dry-run", "--json", "--kb", "beta"])
+                .assert()
+                .success(),
+        );
+        let summary: serde_json::Value = serde_json::from_str(&out).unwrap();
+        summary["pages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|page| page["slug"] == slug)
+            .unwrap()["hits"]
+            .as_i64()
+            .unwrap()
+    };
+    assert_eq!(beta("print-queue"), 1);
+    assert_eq!(decay_of(&fx, "job-queue").1, 1);
+
+    search_for(&fx, "queue --kb alpha").success();
+    assert_eq!(beta("print-queue"), 1);
+    assert_eq!(decay_of(&fx, "job-queue").1, 2);
+}
+
+#[test]
+fn a_worktree_of_the_knowledge_base_counts_usage_in_the_database_of_the_repository() {
+    let fx = Fixture::new();
+    ingest_postgres_note(&fx);
+    let tree = fx.dir.path().join("kb-tree");
+    fx.git(&["worktree", "add", "-q", tree.to_str().unwrap()]);
+
+    fx.akashic("ok")
+        .current_dir(&tree)
+        .args(["search", "fact"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("warning").not());
+    assert_eq!(decay_of(&fx, "fake-page"), (1.0, 1, 0));
+    assert!(fx.kb().join(".git/akashic/usage.sqlite").is_file());
+    assert_eq!(git_in(&tree, &["status", "--porcelain"]), "");
+}

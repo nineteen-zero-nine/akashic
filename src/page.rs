@@ -259,6 +259,85 @@ pub fn wikilinks(prose: &str) -> BTreeSet<String> {
     links
 }
 
+/// The text of `page` with its links to the pages `gone` made plain text:
+/// `[[slug|label]]` becomes its label, `[[slug]]` and `[[slug#heading]]` the
+/// slug. A relation to one of them loses its whole line. Front matter and code
+/// are left as they are, since a link in code is not a link. `page` must have
+/// been read from `text`.
+pub fn unlink(page: &Page, text: &str, gone: &BTreeSet<String>) -> String {
+    let dropped: BTreeSet<usize> = page
+        .relations
+        .iter()
+        .filter(|relation| gone.contains(&relation.target))
+        .map(|relation| relation.line)
+        .collect();
+    let (_, first_line) = body_of(text);
+    let mut out = String::with_capacity(text.len());
+    // Code is told from prose line by line, as `prose_only` does.
+    let mut fence: Option<&str> = None;
+    for (index, line) in text.split_inclusive('\n').enumerate() {
+        let number = index + 1;
+        if number < first_line {
+            out.push_str(line);
+            continue;
+        }
+        if dropped.contains(&number) {
+            continue;
+        }
+        let trimmed = line.trim_start();
+        if let Some(marker) = fence {
+            if trimmed.starts_with(marker) {
+                fence = None;
+            }
+            out.push_str(line);
+            continue;
+        }
+        if let Some(marker) = ["```", "~~~"].into_iter().find(|m| trimmed.starts_with(m)) {
+            fence = Some(marker);
+            out.push_str(line);
+            continue;
+        }
+        // Between backticks the line alternates prose and inline code.
+        for (part, segment) in line.split('`').enumerate() {
+            if part > 0 {
+                out.push('`');
+            }
+            if part % 2 == 0 {
+                out.push_str(&unlink_prose(segment, gone));
+            } else {
+                out.push_str(segment);
+            }
+        }
+    }
+    out
+}
+
+/// `prose` with its links to the pages `gone` made plain text, finding links
+/// as `wikilinks` does.
+fn unlink_prose(prose: &str, gone: &BTreeSet<String>) -> String {
+    let mut out = String::with_capacity(prose.len());
+    let mut rest = prose;
+    while let Some(start) = rest.find("[[") {
+        let after = &rest[start + 2..];
+        let Some(end) = after.find("]]") else { break };
+        let inner = &after[..end];
+        let target = inner.split(['|', '#']).next().unwrap_or("").trim();
+        out.push_str(&rest[..start]);
+        if gone.contains(target) {
+            let label = inner
+                .split_once('|')
+                .map(|(_, label)| label.trim())
+                .filter(|label| !label.is_empty());
+            out.push_str(label.unwrap_or(target));
+        } else {
+            out.push_str(&rest[start..start + 2 + end + 2]);
+        }
+        rest = &after[end + 2..];
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Source ids in `[src:id]` and `[src:id, other-id]`.
 pub fn citations(prose: &str) -> BTreeSet<String> {
     let mut cites = BTreeSet::new();
@@ -360,6 +439,54 @@ mod tests {
         let text = format!("{FRONT}First body line\nSecond\n");
         assert_eq!(body_of(&text), ("First body line\nSecond\n", 7));
         assert_eq!(body_of("no front matter\n"), ("no front matter\n", 1));
+    }
+
+    #[test]
+    fn unlink_makes_links_to_gone_pages_plain_text_and_drops_their_relations() {
+        let text = format!(
+            "{FRONT}See [[gone]], [[gone|the old plan]], [[gone#part]] and [[kept]].\n\
+             Also [[ gone | spaced ]] and [[gone|]] in one line.\n\
+             Inline `[[gone]]` stays, and so does this:\n\
+             ```\n\
+             [[gone]]\n\
+             ```\n\
+             \n\
+             ## Relations\n\
+             \n\
+             - causes [[gone]]: It did [src:a-1].\n\
+             - depends-on [[kept|the kept page]]: Inference: needs it.\n\
+             * delays [[gone#later]]: Inference: slows it.\n"
+        );
+        let p = page(&text);
+        assert_eq!(p.relations.len(), 3);
+        let gone = BTreeSet::from(["gone".to_string()]);
+        let out = unlink(&p, &text, &gone);
+        assert_eq!(
+            out,
+            format!(
+                "{FRONT}See gone, the old plan, gone and [[kept]].\n\
+                 Also spaced and gone in one line.\n\
+                 Inline `[[gone]]` stays, and so does this:\n\
+                 ```\n\
+                 [[gone]]\n\
+                 ```\n\
+                 \n\
+                 ## Relations\n\
+                 \n\
+                 - depends-on [[kept|the kept page]]: Inference: needs it.\n"
+            )
+        );
+        let after = page(&out);
+        assert_eq!(after.links.into_iter().collect::<Vec<_>>(), ["kept"]);
+        assert_eq!(after.relations.len(), 1);
+        assert!(after.relation_problems.is_empty(), "{:?}", after.relation_problems);
+        assert_eq!(after.meta.unwrap().state, State::Draft);
+
+        // Nothing to remove leaves the text as it was, line endings included.
+        let crlf = "---\r\ntitle: T\r\nsummary: S\r\nstate: validated\r\nsources: []\r\n---\r\nSee [[gone]].\r\n";
+        assert_eq!(unlink(&page(crlf), crlf, &gone), crlf.replace("[[gone]]", "gone"));
+        let other = BTreeSet::from(["elsewhere".to_string()]);
+        assert_eq!(unlink(&p, &text, &other), text);
     }
 
     #[test]
